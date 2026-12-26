@@ -1,0 +1,1449 @@
+/*
+  Interface de l'application.
+  Logique : srs.js (calendrier, 80 %), compare.js (vérification), rounds.js (tours de correction),
+  words.js (collection de mots), hints.js (indices), storage.js (sauvegarde).
+*/
+(function () {
+  'use strict';
+
+  var G = window.ANGLAIS;
+  var st;            // état sauvegardé (progression, séance en cours, leçon en cours)
+  var today;         // date du jour « AAAA-MM-JJ »
+  var SPEC = {};     // id → élément de révision (réplique), pour la vérification
+  var TRANS = [];    // « Je transforme une phrase » : toutes les phrases, dans l'ordre du parcours
+  var VIEW = {};     // id → { el, fr, … } pour tout ce qui peut être affiché (mots, répliques)
+  var WORDS;         // collection « Mes mots » (voir words.js)
+  var app = document.getElementById('app');
+
+  /* ---------- Démarrage ---------- */
+
+  function loadScripts(files) {
+    return files.reduce(function (p, src) {
+      return p.then(function () {
+        return new Promise(function (resolve, reject) {
+          var s = document.createElement('script');
+          s.src = src;
+          s.onload = resolve;
+          s.onerror = function () { reject(new Error('Fichier de contenu introuvable : ' + src)); };
+          document.head.appendChild(s);
+        });
+      });
+    }, Promise.resolve());
+  }
+
+  // ?jour=AAAA-MM-JJ dans l'adresse simule une autre date (pour tester le calendrier).
+  function computeToday() {
+    var m = /[?&]jour=(\d{4}-\d{2}-\d{2})/.exec(location.search);
+    return m ? m[1] : SRS.localDate();
+  }
+
+  function buildIndex() {
+    G.course.forEach(function (lid) {
+      (G.lessons[lid].transforms || []).forEach(function (t) {
+        TRANS.push(t);
+        VIEW[t.id] = { en: Compare.reference(t), fr: t.fr.replace(/\*\*/g, ''), transform: true };
+      });
+    });
+    Object.keys(G.lessons).forEach(function (lid) {
+      var l = G.lessons[lid];
+      (l.lines || []).forEach(function (x) {
+        var c = l.characters[x.speaker];
+        SPEC[x.id] = { id: x.id, kind: 'line', lesson: lid, parts: x.parts, traps: x.traps, fr: x.fr,
+                       audio: Compare.reference(x), who: c.en + ', ' + c.fr };
+        VIEW[x.id] = { en: Compare.reference(x), fr: x.fr };
+      });
+    });
+    WORDS = Words.build(G);
+    WORDS.list.forEach(function (w) { if (!VIEW[w.id]) VIEW[w.id] = { en: w.say, fr: w.ask, card: true }; });
+  }
+
+  function boot() {
+    st = Storage.load();
+    Speech.configure(st.settings);
+    buildIndex();
+    // Une leçon déjà terminée n'a plus de progression en cours.
+    if (st.lessonProgress && st.lessonsDone[st.lessonProgress.id] && st.lessonProgress.step < 4) st.lessonProgress = null;
+    window.addEventListener('hashchange', route);
+    route();
+  }
+
+  loadScripts(['content/audio.js'].concat(G.files)).then(boot).catch(function (e) {
+    app.textContent = e.message;
+  });
+
+  // Hors ligne : sw.js garde l'application et l'audio sur l'appareil.
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(function () {});
+  }
+
+  /*
+    Le parcours de la personne, selon son point de départ (st.start). En commençant au niveau 2, les leçons
+    du niveau 1 déjà faites restent là ; les autres reviennent si l'on change de point de départ dans Réglages.
+  */
+  function levelOf(lid) { return G.levels.filter(function (l) { return l.lessons.indexOf(lid) !== -1; })[0]; }
+  function skipped(lid) { return st.start === 'a2' && levelOf(lid).id === 'a1' && !st.lessonsDone[lid]; }
+  function course() { return G.course.filter(function (lid) { return !skipped(lid); }); }
+
+  function save() { Storage.save(st); }
+
+  /* ---------- Outils d'affichage ---------- */
+
+  function h(tag, props) {
+    var el = document.createElement(tag);
+    props = props || {};
+    Object.keys(props).forEach(function (k) {
+      var v = props[k];
+      if (v === null || v === undefined || v === false) return;
+      if (k === 'class') el.className = v;
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else if (k === 'html') el.innerHTML = v;
+      else if (k in el && typeof v !== 'string') el[k] = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    });
+    for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    return el;
+  }
+  function add(el, kid) {
+    if (kid === null || kid === undefined || kid === false) return;
+    if (Array.isArray(kid)) { kid.forEach(function (k) { add(el, k); }); return; }
+    el.appendChild(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+  // **gras** et *italique* dans le contenu.
+  function md(text, tag) {
+    var html = esc(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\*(.+?)\*/g, '<em>$1</em>');
+    return h(tag || 'span', { html: html });
+  }
+
+  function segs(list, cls) {
+    return h('span', { class: cls || 'answer' }, list.map(function (s) {
+      return s.cls ? h('span', { class: s.cls }, s.t) : s.t;
+    }));
+  }
+
+  function mount() {
+    app.innerHTML = '';
+    for (var i = 0; i < arguments.length; i++) add(app, arguments[i]);
+    window.scrollTo(0, 0);
+  }
+
+  function fmtDate(s, withDay) {
+    var o = withDay ? { weekday: 'long', day: 'numeric', month: 'long' } : { day: 'numeric', month: 'long' };
+    return new Date(s + 'T12:00:00').toLocaleDateString('fr-FR', o);
+  }
+
+  function plural(n, one, many) { return n + ' ' + (n > 1 ? many : one); }
+
+  function say(text) { Speech.speak(text); }
+
+  // Bouton d'écoute, suivi d'un bouton « Lent ».
+  function playBtn(text, label, opts) {
+    opts = opts || {};
+    function btn(lbl, slow, aria) {
+      var b = h('button', { class: 'play' + (opts.mini ? ' mini' : '') + (slow ? ' slow' : ''), type: 'button', 'aria-label': aria }, lbl);
+      b.addEventListener('click', function () {
+        Speech.speak(text, { slow: slow }).then(function (r) {
+          b.textContent = r === 'error' ? 'Audio indisponible' : lbl;
+        });
+      });
+      return b;
+    }
+    return h('span', { class: 'audio' }, btn(label || '▶ Écouter', false, 'Écouter'), btn('Lent', true, 'Écouter lentement'));
+  }
+
+  function dots(n, cur) {
+    var d = h('div', { class: 'dots', 'aria-hidden': 'true' });
+    for (var i = 0; i < n; i++) d.appendChild(h('span', { class: i <= cur ? 'on' : '' }));
+    return d;
+  }
+
+  function focusSoon(el) { setTimeout(function () { el.focus({ preventScroll: true }); }, 30); }
+
+  // Champ de saisie : le clavier habituel de l'appareil, sans correction automatique.
+  function textField(multi) {
+    var props = { lang: 'en', autocomplete: 'off', autocapitalize: 'sentences', spellcheck: 'false',
+                  autocorrect: 'off', placeholder: 'Écrivez en anglais…', 'aria-label': 'Votre réponse en anglais' };
+    return multi ? h('textarea', Object.assign({ rows: 3 }, props)) : h('input', Object.assign({ type: 'text' }, props));
+  }
+
+  /* ---------- Navigation ---------- */
+
+  function route() {
+    today = computeToday();
+    Speech.stop();
+    var hash = location.hash || '#/';
+    crumbs(hash);
+    if (!st.onboarded && hash !== '#/bienvenue' && !(st.start && hash === '#/methode')) { location.hash = '#/bienvenue'; return; }
+    if (hash === '#/seance') return viewSession();
+    if (hash === '#/lecons') return viewLessons();
+    if (hash.indexOf('#/lecon/') === 0) return viewLessonStatic(hash.slice(8));
+    if (hash.indexOf('#/texte/') === 0) return viewText(hash.slice(8));
+    if (hash === '#/mots') return viewWords();
+    if (hash.indexOf('#/mot/') === 0) return viewWord(hash.slice(6));
+    if (hash === '#/dire') return viewTrain('d');
+    if (hash === '#/ecrire') return viewTrain('e');
+    if (hash === '#/progres') return viewProgress();
+    if (hash === '#/reglages') return viewSettings();
+    if (hash === '#/bienvenue') return viewStart();
+    if (hash === '#/methode') return viewMethod();
+    return viewHome();
+  }
+
+  // En haut de chaque page, sauf l'accueil : « ‹ Accueil », puis la page au-dessus s'il y en a une.
+  function crumbs(hash) {
+    var nav = document.getElementById('nav');
+    var up = /^#\/mot\//.test(hash) ? ['#/mots', 'Mes mots'] : /^#\/(lecon|texte)\//.test(hash) ? ['#/lecons', 'Leçons'] : null;
+    nav.innerHTML = '';
+    nav.hidden = !st.onboarded || !/^#\/./.test(hash);
+    add(nav, [h('a', { href: '#/' }, '‹ Accueil'), up ? h('a', { href: up[0] }, '‹ ' + up[1]) : null]);
+  }
+
+  function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+
+  /* ---------- Bienvenue ---------- */
+
+  // Première question : par où commencer ? Deux boutons.
+  function viewStart() {
+    mount(
+      h('h1', null, 'Welcome!'),
+      h('p', { class: 'start-question' }, 'Où voulez-vous commencer ?'),
+      G.levels.map(function (l) {
+        return h('button', { class: 'start', type: 'button', onclick: function () { choose(l.id); } },
+          h('span', { class: 'start-title' }, l.button),
+          h('span', { class: 'start-info' }, l.about),
+          h('span', { class: 'en start-example' }, '« ' + l.example + ' »'));
+      }),
+      h('p', { class: 'muted small-text center', style: 'margin-top:18px' }, 'Vous pourrez changer plus tard, dans Réglages, sans rien perdre.'));
+    function choose(id) { st.start = id; save(); go(st.onboarded ? '#/' : '#/methode'); }
+  }
+
+  function viewMethod() {
+    mount(
+      h('h1', null, 'La méthode'),
+      h('p', { class: 'muted' }, 'Quelques mots avant de commencer, une seule fois.'),
+      h('div', { class: 'card' },
+        h('ul', null,
+          h('li', null, 'Vous retrouvez l’anglais de mémoire, avant de voir la réponse. Pas de choix multiples.'),
+          h('li', null, 'Dire et écrire sont deux défis séparés : chacun a ses propres révisions, jamais le même jour pour une même phrase.'),
+          h('li', null, 'Chaque séance commence par un test à froid de ce que vous avez appris, à intervalles croissants (1, 3, 7, 21, 60 jours).'),
+          h('li', null, 'Avant chaque nouvelle leçon, un test rapide sur la précédente. À 80 % de réussite, la suivante s’ouvre ; sinon, vous reprenez vos erreurs et vous le repassez.'),
+          h('li', null, 'Peu de choses nouvelles à la fois : 6 phrases par leçon. Autant de leçons par jour que vous voulez.'),
+          h('li', null, 'Une erreur revient, réponse cachée, jusqu’à ce qu’elle soit juste. Seule la première réponse compte pour vos progrès.'),
+          h('li', null, 'Ensuite, vous transformez des phrases connues, un seul élément à la fois.'),
+          h('li', null, 'Le progrès, c’est ce que vous savez dire ou écrire seul. Pas de points ni de séries.'))),
+      h('h2', null, 'Écrire'), writingHelp(),
+      h('h2', null, 'Prononcer'), soundHelp(),
+      h('p', { class: 'muted small-text' }, 'Votre progression reste sur cet appareil. Pensez à l’exporter de temps en temps (Réglages).'),
+      h('button', { class: 'primary block', onclick: function () { st.onboarded = true; save(); go('#/'); } }, 'Commencer'));
+  }
+
+  function writingHelp() {
+    return h('ul', null,
+      h('li', null, 'Forme courte ou longue, les deux sont justes : ', h('span', { class: 'en' }, 'I’m = I am, don’t = do not'), '.'),
+      h('li', null, 'Une apostrophe oubliée (', h('span', { class: 'en' }, 'dont'), ') est signalée, mais la réponse reste juste.'),
+      h('li', null, 'Majuscules et ponctuation ne comptent pas. Les chiffres sont acceptés : ', h('span', { class: 'en' }, '3 = three'), '.'));
+  }
+
+  function soundHelp() {
+    return h('div', null,
+      h('p', null, 'L’orthographe anglaise ne dit pas toujours le son. Sous chaque mot, il est noté entre crochets, en lettres françaises : ',
+        h('span', { class: 'en' }, 'water'), ' [WÔteu]. La syllabe en MAJUSCULES est la plus forte.'),
+      h('ul', null,
+        h('li', null, h('strong', null, 'th '), ': la langue entre les dents, en soufflant (', h('span', { class: 'en' }, 'thank you'), ') ; ', h('strong', null, 'dh '), ': pareil, avec la voix (', h('span', { class: 'en' }, 'the'), ').'),
+        h('li', null, h('strong', null, 'h '), ': on souffle vraiment (', h('span', { class: 'en' }, 'house'), ').'),
+        h('li', null, h('strong', null, 'œ '), ': entre « a » et « eu » (', h('span', { class: 'en' }, 'cup'), ') ; ', h('strong', null, 'ôw '), ': « o » qui finit en « ou » (', h('span', { class: 'en' }, 'no'), ').'),
+        h('li', null, h('strong', null, 'î, oû, ô, â, eû '), ': son long.')));
+  }
+
+  /* ---------- Accueil ---------- */
+
+  function sessionInProgress() {
+    return !!(st.session && st.session.day === today && st.session.phase !== 'fin');
+  }
+
+  function dueSplit(keys) {
+    var says = keys.filter(SRS.isSay).length, writes = keys.length - says;
+    return [says ? says + ' à dire' : '', writes ? writes + ' à écrire' : ''].filter(Boolean).join(', ');
+  }
+
+  // Démarrer la séance directement à la bonne étape.
+  function start(phase, lessonId) {
+    st.session = phase ? { day: today, phase: phase, test: Rounds.create([]), lessonId: lessonId || null } : null;
+    save();
+    go('#/seance');
+  }
+
+  /*
+    La prochaine étape : { title, text, button, run, then }. Dans l'ordre : la séance en cours, les révisions,
+    la leçon commencée, le test rapide ou la leçon suivante.
+  */
+  function upcoming() {
+    var up = nextUp(), due = SRS.dueIds(st.items, today), s = sessionInProgress() ? st.session : null;
+    var lesson = up.lesson && G.lessons[up.lesson], name = lesson && shortTitle(lesson);
+    var goLesson = (up.mode === 'quiz' ? 'un test rapide, puis ' : '') + name;
+    if (s && s.phase === 'test' && !Rounds.isDone(s.test)) {
+      var left = s.test.queue.length - s.test.pos;
+      return { title: 'Finir les révisions', text: s.test.round > 1 ? plural(left, 'erreur à reprendre', 'erreurs à reprendre') : 'Encore ' + dueSplit(s.test.queue.slice(s.test.pos)),
+               button: 'Reprendre', run: function () { go('#/seance'); }, then: lesson ? goLesson : null };
+    }
+    if (due.length && !s) {
+      return { title: 'Réviser ' + plural(due.length, 'élément', 'éléments'), text: dueSplit(due),
+               button: 'Commencer les révisions', run: function () { start(null); }, then: lesson ? goLesson : null };
+    }
+    if (s && s.phase === 'transform' && transformsToday().length) {
+      return { title: 'Je transforme une phrase', text: 'Une phrase connue, un seul élément changé.',
+               button: 'Continuer', run: function () { go('#/seance'); }, then: lesson ? goLesson : null };
+    }
+    if (lesson && st.lessonProgress && st.lessonProgress.id === up.lesson) {
+      var after = course()[course().indexOf(up.lesson) + 1];
+      return { title: 'Finir : ' + name, text: lessonName(lesson), button: 'Continuer la leçon',
+               run: function () { start('lesson', up.lesson); }, then: after ? 'un test rapide, puis ' + shortTitle(G.lessons[after]) : null };
+    }
+    if (up.mode === 'quiz') {
+      var begun = st.quiz && st.quiz.after === up.last && st.quiz.ex;
+      return { title: 'Test rapide', text: 'Sur ' + shortTitle(G.lessons[up.last]) + '. À 80 %, la leçon suivante s’ouvre.',
+               button: begun ? 'Reprendre le test' : 'Commencer le test', run: function () { start('quiz'); }, then: name + ' — ' + lessonName(lesson) };
+    }
+    if (up.mode === 'lesson') {
+      return { title: name, text: lessonName(lesson), button: 'Commencer la leçon', run: function () { start('lesson', up.lesson); }, extra: tomorrowLine(up.lesson) };
+    }
+    if (transformsToday().length) {
+      return { title: 'Je transforme une phrase', text: 'Une phrase connue, un seul élément changé.', button: 'Commencer', run: function () { start('transform'); } };
+    }
+    return { title: 'Maîtriser tous mes mots', text: 'Toutes les leçons sont faites. Rien à revoir aujourd’hui.', button: 'M’entraîner',
+             run: function () { var c = wordCounts(); go(c.leftE > c.leftD ? '#/ecrire' : '#/dire'); } };
+  }
+
+  function lessonName(l) { return l.titleFr; }
+
+  function wordCounts() { return Words.counts(WORDS, st.words, st.lessonsDone); }
+
+  var ICON = {
+    say: '<path d="M4 5h16v11H10l-5 4v-4H4z"/><path d="M8 9h8M8 12h5"/>',
+    write: '<path d="M4 20l1-5L16 4l4 4L9 19z"/><path d="M13.5 6.5l4 4"/>',
+    words: '<rect x="4" y="7" width="11" height="13" rx="2"/><path d="M8 4h10a2 2 0 0 1 2 2v11"/>',
+    lessons: '<path d="M12 6c-2-2-5-2-8-2v14c3 0 6 0 8 2 2-2 5-2 8-2V4c-3 0-6 0-8 2z"/><path d="M12 6v14"/>',
+    progress: '<path d="M4 20h16"/><path d="M7 16v-4M12 16V8M17 16V4"/>',
+    settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>'
+  };
+
+  // Une case de l'accueil. Sans lien (pas encore ouverte) : grisée.
+  function tile(icon, title, info, href, cls) {
+    return h(href ? 'a' : 'div', { class: 'tile' + (cls ? ' ' + cls : '') + (href ? '' : ' off'), href: href || null },
+      h('span', { class: 'tile-icon', 'aria-hidden': 'true', html: '<svg viewBox="0 0 24 24">' + ICON[icon] + '</svg>' }),
+      h('span', { class: 'tile-title' }, title), h('span', { class: 'tile-info' }, info));
+  }
+
+  function viewHome() {
+    var c = wordCounts(), step = upcoming();
+    var done = course().filter(function (id) { return st.lessonsDone[id]; }).length;
+    var mine = goals(), reached = mine.filter(function (x) { return canDo(x).green; }).length;
+    function left(n) { return !c.total ? 'Après la première leçon' : n ? plural(n, 'mot', 'mots') + ' à maîtriser' : 'Tout est maîtrisé ✓'; }
+    mount(
+      h('p', { class: 'muted home-date' }, fmtDate(today, true)),
+      h('div', { class: 'card home-words' },
+        h('div', { class: 'label' }, 'Mots maîtrisés'),
+        h('p', { class: 'home-count' }, h('span', { class: 'big-number' }, c.both), ' sur ' + c.total),
+        h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (c.total ? 100 * c.both / c.total : 0) + '%' })),
+        h('div', { class: 'home-halves' }, h('span', null, 'Dire : ', h('strong', null, c.d)), h('span', null, 'Écrire : ', h('strong', null, c.e)))),
+      h('div', { class: 'card next' },
+        h('div', { class: 'label' }, 'Prochaine étape'),
+        h('h1', null, step.title),
+        h('p', null, step.text),
+        step.extra || null,
+        h('button', { class: 'primary block', type: 'button', onclick: step.run }, step.button),
+        step.then ? h('p', { class: 'muted small-text home-then' }, 'Ensuite : ' + step.then) : null),
+      h('h2', null, 'M’entraîner'),
+      h('div', { class: 'tiles' },
+        tile('say', 'Dire', left(c.leftD), c.total ? '#/dire' : null, 'say'),
+        tile('write', 'Écrire', left(c.leftE), c.total ? '#/ecrire' : null, 'write')),
+      h('div', { class: 'tiles', style: 'margin-top:22px' },
+        tile('words', 'Mes mots', c.total ? plural(c.total, 'mot débloqué', 'mots débloqués') : 'Votre dictionnaire', '#/mots'),
+        tile('lessons', 'Leçons', done + ' sur ' + course().length, '#/lecons'),
+        tile('progress', 'Progrès', reached + ' sur ' + mine.length + ' objectifs', '#/progres'),
+        tile('settings', 'Réglages', 'Point de départ, voix, sauvegarde', '#/reglages')));
+  }
+
+  function lessonTitle(l) {
+    return 'Dialogue ' + l.number + ' — ' + l.title + ' (' + l.titleFr + ')';
+  }
+
+  /* ---------- Moteur d'exercice : tours de correction ---------- */
+
+  /*
+    cfg :
+      get(), set(state)            état des tours (sauvegardé par set)
+      head()                       en-tête de l'écran
+      item(id, retry, onAnswer, next)  carte d'exercice ; onAnswer(ok, typed) dès la réponse, next() pour avancer
+                                       typed : { answer, matched, hint } si la réponse est tapée
+      onFirst(id, ok, typed)       facultatif : réponse du premier tour (la seule qui compte)
+      done()                       exercice terminé (tout est juste)
+      finished(state)              facultatif : vrai pour terminer avant que tout soit juste
+      stop                         texte du lien pour s'arrêter, ou null
+  */
+  function runExercise(cfg) {
+    function render() {
+      var s = cfg.get();
+      var c = Rounds.current(s);
+      if (!c || (cfg.finished && cfg.finished(s))) { cfg.done(); return; }
+      if (c.type === 'pause') {
+        mount(cfg.head(), roundLine(s, c),
+          pauseCard(SRS.base(Rounds.pauseCandidate(s, c.id) || '') || null, SRS.base(c.id), function () { cfg.set(Rounds.pauseDone(cfg.get())); render(); }),
+          stopLink(cfg.stop));
+        return;
+      }
+      var answered = false;
+      mount(cfg.head(), roundLine(s, c),
+        cfg.item(c.id, c.retry, function (ok, typed) {
+          if (answered) return;
+          answered = true;
+          var cur = cfg.get();
+          var first = cur.round === 1;
+          cfg.set(Rounds.answer(cur, ok));
+          if (first && cfg.onFirst) cfg.onFirst(c.id, ok, typed);
+        }, render),
+        stopLink(cfg.stop));
+    }
+    render();
+  }
+
+  function roundLine(s, c) {
+    if (s.round === 1) return h('p', { class: 'counter' }, (s.pos + 1) + ' / ' + s.queue.length);
+    return h('p', { class: 'counter retry-line' },
+      'À reprendre, réponse cachée — ' + plural(s.queue.length - s.pos, 'élément restant', 'éléments restants'));
+  }
+
+  function stopLink(text) {
+    if (!text) return null;
+    return h('p', { class: 'center', style: 'margin-top:22px' },
+      h('a', { href: '#/', class: 'small-text' }, text));
+  }
+
+  // Avant de redemander le dernier élément : regarder brièvement autre chose.
+  function pauseCard(otherId, forId, cont) {
+    var v = otherId && VIEW[otherId];
+    if (!v) {
+      var ids = Object.keys(VIEW).filter(function (k) { return k !== forId && !VIEW[k].transform && !VIEW[k].card; });
+      v = VIEW[ids[(forId.length * 7) % ids.length]];
+    }
+    var btn = h('button', { class: 'primary block', onclick: cont }, 'Continuer');
+    focusSoon(btn);
+    return h('div', { class: 'card center' },
+      h('p', { class: 'muted small-text' }, 'Petite pause, avant la dernière reprise'),
+      h('div', { class: v.en.length > 14 ? 'en-m' : 'en-l' }, v.en),
+      h('p', { class: 'muted' }, v.fr),
+      playBtn(v.en, '▶ Écouter', { mini: true }),
+      btn);
+  }
+
+  /* ---------- Cartes d'exercice ---------- */
+
+  /*
+    Réponse tapée, vérifiée automatiquement.
+    o : { spec, fr, who, audio, wordAudio (écouter le mot avant de répondre),
+          hints (élément dont on peut demander les indices), hintNote }
+  */
+  function typedCard(o, onAnswer, next) {
+    var card = h('div', { class: 'card' });
+    var input = textField(o.spec.kind === 'line');
+    var out = h('div');
+    var check = h('button', { class: 'primary block', type: 'button' }, 'Vérifier');
+    var locked = false;
+    function verify() {
+      if (locked || !input.value.trim()) return;
+      locked = true;
+      var r = Compare.check(input.value, o.spec);
+      input.disabled = true; check.remove();
+      if (hints) hints.close();
+      onAnswer(r.ok, { answer: input.value, matched: r.matched, hint: !!(hints && hints.used()) });
+      if (!r.ok) say(o.audio);
+      var nextBtn = h('button', { class: 'primary block', type: 'button', onclick: next }, 'Suivant');
+      add(out, [feedbackBox(r, o.audio), r.ok ? null : h('p', { class: 'muted small-text' }, 'Ce point reviendra, réponse cachée.'), nextBtn]);
+      focusSoon(nextBtn);
+    }
+    check.addEventListener('click', verify);
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); verify(); }
+    });
+    add(card, [
+      o.who ? h('div', { class: 'speaker' }, o.who) : null,
+      o.fr ? h('p', { class: 'prompt' }, o.fr) : null,
+      o.wordAudio ? playBtn(o.audio, '▶ Écouter le mot', { mini: true }) : null,
+      input, check, out]);
+    var hints = o.hints ? hintBox(Hints.list(o.hints), o.hints.kind === 'word', o.hintNote, input) : null;
+    if (hints) input.after(hints.box);
+    focusSoon(input);
+    return card;
+  }
+
+  // Bouton « Indice » : chaque toucher aide un peu plus. keep : garder les indices précédents à l'écran.
+  function hintBox(list, keep, note, input) {
+    var n = 0;
+    var zone = h('div', { 'aria-live': 'polite' });
+    var btn = h('button', { class: 'play mini', type: 'button', onclick: more }, 'Indice');
+    function more() {
+      var x = list[n++];
+      if (!keep) zone.innerHTML = '';   // phrase : chaque indice contient le précédent
+      add(zone, x.kind === 'tip' ? md(x.text, 'p') : h('p', { class: x.kind === 'english' ? 'en hint-english' : 'hint-sound' }, x.text));
+      if (n === 1 && note) box.appendChild(h('p', { class: 'muted small-text' }, note));
+      if (n < list.length) btn.textContent = 'Autre indice (' + (list.length - n) + ')';
+      else btn.remove();
+      if (input) input.focus({ preventScroll: true });
+    }
+    var box = h('div', { class: 'hints' }, zone, btn);
+    return { box: box, used: function () { return n > 0; }, close: function () { if (n) btn.remove(); else box.remove(); } };
+  }
+
+  /*
+    Réponse auto-évaluée (lire, dire à voix haute) : on révèle, puis « Juste » / « Raté ».
+    o : { prompt (nœud), revealLabel, reveal() → nœuds, audio, yes, no, again, hints (hintBox) }
+  */
+  function selfCard(o, onAnswer, next) {
+    var card = h('div', { class: 'card' + (o.center ? ' center' : '') });
+    var zone = h('div');
+    var btn = h('button', { class: 'play block' }, o.revealLabel);
+    btn.addEventListener('click', function () {
+      btn.remove();
+      if (o.hints) o.hints.close();
+      say(o.audio);
+      add(zone, [o.reveal(),
+        playBtn(o.audio, '▶ Réécouter', { mini: true }),
+        o.question ? h('p', { style: 'margin-top:12px' }, o.question) : null,
+        h('div', { class: 'row' },
+          h('button', { class: 'yes', onclick: function () { onAnswer(true); next(); } }, o.yes || 'Juste'),
+          h('button', { class: 'no', onclick: function () { missed(); } }, o.no || 'Raté'))]);
+    });
+    function missed() {
+      onAnswer(false);
+      zone.innerHTML = '';
+      say(o.audio);
+      var nextBtn = h('button', { class: 'primary block', onclick: next }, 'Suivant');
+      add(zone, [h('div', { class: 'feedback bad' },
+          h('div', { class: 'verdict' }, 'À reprendre.'),
+          o.reveal(),
+          playBtn(o.audio, '▶ Réécouter', { mini: true })),
+        h('p', { class: 'muted small-text' }, o.again || 'Ce point reviendra, réponse cachée.'),
+        nextBtn]);
+      focusSoon(nextBtn);
+    }
+    add(card, [o.prompt, o.hints ? o.hints.box : null, btn, zone]);
+    return card;
+  }
+
+  // Rappel de mémoire : le défi (dire ou écrire) vient de la clé, on ne choisit pas.
+  function recallCard(key, onAnswer, next, hintNote) {
+    var spec = SPEC[SRS.base(key)], says = SRS.isSay(key), card;
+    if (says) {
+      var hints = hintBox(Hints.first(spec), true, hintNote);
+      card = selfCard({
+        prompt: [h('div', { class: 'speaker' }, spec.who),
+                 h('p', { class: 'prompt' }, spec.fr),
+                 h('p', { class: 'muted' }, 'Dites-le à voix haute, puis écoutez.')],
+        revealLabel: '▶ Écouter et voir la réponse',
+        reveal: function () { return [h('div', { class: 'label' }, 'Réponse'), h('div', { class: 'answer' }, spec.audio)]; },
+        audio: spec.audio,
+        question: 'Aviez-vous dit la même chose ?',
+        hints: hints
+      }, function (ok) { onAnswer(ok, { hint: hints.used() }); }, next);
+    } else {
+      card = typedCard({ spec: spec, fr: spec.fr, who: spec.who, audio: spec.audio,
+                         hints: spec, hintNote: hintNote }, onAnswer, next);
+    }
+    card.insertBefore(h('div', { class: 'mode ' + (says ? 'say' : 'write') }, says ? 'Dire' : 'Écrire'), card.firstChild);
+    return card;
+  }
+
+  function feedbackBox(r, audio) {
+    var cls = r.level === 'exact' ? 'ok' : r.level === 'small' ? 'small' : 'bad';
+    var box = h('div', { class: 'feedback ' + cls });
+    if (r.ok) {
+      add(box, h('div', { class: 'verdict' }, r.level === 'exact' ? 'Juste.' : 'Juste — petite faute.'));
+      if (r.apostrophe) add(box, h('p', { class: 'small-text' }, 'Apostrophe manquante ou mal placée (surlignée).'));
+      add(box, segs(r.expected));
+      if (r.long) add(box, h('p', { class: 'small-text muted' }, 'Forme courte ou longue : les deux sont justes. En parlant, on contracte presque toujours.'));
+      if (r.capitals.length) add(box, h('p', { class: 'small-text muted' }, 'Toujours avec une majuscule : ', h('span', { class: 'en' }, r.capitals.join(', ')), '.'));
+      if (r.variant) {
+        add(box, [h('div', { class: 'label' }, 'Variante acceptée. La référence :'), h('div', { class: 'answer' }, r.reference)]);
+      }
+    } else {
+      add(box, h('div', { class: 'verdict' }, 'Raté.'));
+      if (r.given.length) add(box, [h('div', { class: 'label' }, 'Votre réponse'), segs(r.given)]);
+      add(box, [h('div', { class: 'label' }, 'Attendu'), segs(r.expected)]);
+      if (r.matched !== r.reference) {
+        add(box, [h('div', { class: 'label' }, 'Référence'), h('div', { class: 'answer' }, r.reference)]);
+      }
+      r.messages.forEach(function (m) { var p = md(m, 'p'); p.className = 'message'; add(box, p); });
+    }
+    if (audio) add(box, h('div', { style: 'margin-top:10px' }, playBtn(audio, '▶ Écouter', { mini: true })));
+    return box;
+  }
+
+  /* ---------- Séance ---------- */
+
+  function viewSession() {
+    if (!st.session || st.session.day !== today) {
+      var due = SRS.dueIds(st.items, today);
+      st.session = { day: today, phase: due.length ? 'test' : 'after', test: Rounds.create(due), lessonId: null };
+      save();
+    }
+    renderSession();
+  }
+
+  function setPhase(phase) { st.session.phase = phase; save(); renderSession(); }
+
+  function renderSession() {
+    var p = st.session.phase;
+    if (p === 'test') return phaseTest();
+    if (p === 'after') return phaseAfter();
+    if (p === 'quiz') return phaseQuiz();
+    if (p === 'lesson') return phaseLesson();
+    if (p === 'transform') return phaseTransform();
+    return phaseEnd();
+  }
+
+  /*
+    « Mes mots » : une première réponse compte pour chaque mot qu'elle contient. Phrase dite à voix haute
+    et ratée : on ne sait pas quel mot manquait, donc rien n'est compté.
+  */
+  function track(spec, ok, detail) {
+    var tokens, typed = !!detail && detail.answer !== undefined, hint = !!detail && detail.hint;
+    if (typed) tokens = Compare.wordResults(detail.answer, detail.matched);
+    else if (ok) tokens = Compare.words(spec.audio).map(function (t) { return { k: t, ok: true }; });
+    else return;
+    var found = Words.credit(WORDS, tokens);
+    Object.keys(found).forEach(function (id) { countWord(id, found[id], typed ? (hint ? 'h' : 'e') : (hint ? 'i' : 'o')); });
+    save();
+  }
+
+  function countWord(id, ok, how) {
+    if (Words.unlocked(WORDS.byId[id], st.lessonsDone)) st.words[id] = Words.record(st.words[id], ok, today, how);
+  }
+
+  // key : « id » (écrit) ou « id:dire ». Seul le calendrier de ce défi change.
+  function record(key, ok, detail) {
+    if (!st.items[key]) return;
+    track(SPEC[SRS.base(key)], ok, detail);
+    st.items[key] = SRS.review(st.items[key], ok, today, detail && detail.hint);
+    var d = st.days[today] || (st.days[today] = { tested: 0, correct: 0 });
+    d.tested++;
+    if (ok) d.correct++;
+    save();
+  }
+
+  function phaseTest() {
+    // Un élément dont le contenu a disparu est retiré du test.
+    var s = st.session.test;
+    s.queue = s.queue.filter(function (key) { return SPEC[SRS.base(key)]; });
+    runExercise({
+      get: function () { return st.session.test; },
+      set: function (n) { st.session.test = n; save(); },
+      head: function () { return [h('h1', null, 'Test à froid'), h('p', { class: 'muted small-text' }, 'De mémoire.')]; },
+      item: function (id, retry, onAnswer, next) {
+        return recallCard(id, onAnswer, next, retry ? null : 'Une réponse juste avec un indice compte, et revient demain.');
+      },
+      onFirst: record,
+      done: function () { setPhase('after'); },
+      stop: 'Arrêter ici et reprendre plus tard'
+    });
+  }
+
+  function nextUp() { return SRS.nextUp(st, course(), lessonItems, today); }
+
+  // Éléments de révision appris dans une leçon.
+  function lessonItems(lid) {
+    return Object.keys(SPEC).filter(function (id) { return SPEC[id].lesson === lid; });
+  }
+
+  function lessonButton(lid) {
+    return h('button', { class: 'primary block', onclick: function () { st.session.lessonId = lid; setPhase('lesson'); } },
+      st.lessonProgress && st.lessonProgress.id === lid ? 'Reprendre la leçon' : 'Commencer la leçon');
+  }
+
+  // À partir de la 3e leçon de la journée : une information, pas un blocage.
+  function tomorrowLine(lid) {
+    if (SRS.lessonsOn(st.lessonsDone, today) < 2) return null;
+    var fresh = lessonItems(lid).filter(function (id) { return !st.items[id]; }).length;
+    var n = SRS.dueIds(st.items, SRS.addDays(today, 1)).length + fresh;
+    return h('p', { class: 'muted small-text' }, 'Demain : ' + plural(n, 'révision prévue', 'révisions prévues') + ', avec cette leçon.');
+  }
+
+  function endButton(cls) {
+    return h('button', { class: cls, onclick: function () { setPhase('transform'); } },
+      transformsToday().length ? 'Je transforme une phrase' : 'Terminer la séance');
+  }
+
+  function phaseAfter() {
+    var up = nextUp();
+    var score = Rounds.firstScore(st.session.test);
+    var lines = [];
+    if (score.tested) {
+      var p = Math.round(100 * score.correct / score.tested);
+      lines.push(h('p', { class: 'big-number' }, score.correct + ' / ' + score.tested));
+      lines.push(h('p', { class: 'muted' }, 'justes du premier coup au test à froid (' + p + ' %)'));
+      if (score.correct < score.tested) lines.push(h('p', { class: 'small-text muted' }, 'Vos erreurs ont été reprises jusqu’à être justes ; elles reviennent demain.'));
+    } else {
+      lines.push(h('p', null, 'Rien à revoir aujourd’hui.'));
+    }
+    if (up.mode === 'finished') {
+      lines.push(h('p', null, 'Toutes les leçons disponibles sont faites : aujourd’hui, révision seulement.'), endButton('primary block'));
+    } else if (up.mode === 'lesson') {
+      lines.push(h('p', null, 'Leçon suivante :'), h('p', null, h('strong', null, lessonTitle(G.lessons[up.lesson]))),
+        tomorrowLine(up.lesson), lessonButton(up.lesson), endButton('block'));
+    } else {
+      var started = st.quiz && st.quiz.after === up.last && st.quiz.ex;
+      lines.push(h('p', null, 'Un test rapide, de mémoire, ouvre la leçon suivante :'),
+        h('p', null, h('strong', null, lessonTitle(G.lessons[up.lesson]))),
+        h('button', { class: 'primary block', onclick: function () { setPhase('quiz'); } },
+          started ? 'Reprendre le test rapide' : 'Commencer le test rapide'),
+        endButton('block'));
+    }
+    mount(h('h1', null, score.tested ? 'Bilan du test' : 'Séance du jour'), h('div', { class: 'card' }, lines));
+  }
+
+  /* ---------- Test rapide avant une nouvelle leçon ---------- */
+
+  // Il ne passe jamais par record() : ni le calendrier, ni les 7 jours, ni les progrès n'en tiennent compte.
+  function phaseQuiz() {
+    var up = nextUp();
+    if (up.mode === 'finished') return setPhase('transform');
+    if (!st.quiz || st.quiz.after !== up.last) st.quiz = { after: up.last, passed: false, ex: null, missed: [] };
+    var q = st.quiz;
+    if (!q.ex) q.ex = Rounds.create(SRS.quizItems(lessonItems(up.last), knownItems(), q.missed, Math.random, today));
+    q.ex.queue = q.ex.queue.filter(function (key) { return SPEC[SRS.base(key)]; });
+    save();
+
+    // Fin du premier tour à 80 % : la leçon s'ouvre tout de suite, sauf si l'on choisit de reprendre ses erreurs.
+    function openNow() {
+      var s = st.quiz.ex, score = Rounds.firstScore(s);
+      return s.round > 1 && SRS.decision(score.tested, score.correct).newAllowed && !st.quiz.fix;
+    }
+    runExercise({
+      get: function () { return st.quiz.ex; },
+      set: function (n) { st.quiz.ex = n; if (openNow()) st.quiz.passed = true; save(); },
+      head: function () {
+        return [h('h1', null, 'Test rapide'), h('p', { class: 'muted small-text' },
+          'De mémoire : la dernière leçon et quelques éléments plus anciens. Vos révisions prévues ne changent pas.')];
+      },
+      item: function (id, retry, onAnswer, next) { return recallCard(id, onAnswer, next); },
+      onFirst: function (id, ok, detail) { track(SPEC[SRS.base(id)], ok, detail); },
+      finished: openNow,
+      done: quizResult,
+      stop: 'Arrêter ici et reprendre plus tard'
+    });
+  }
+
+  // Éléments appris dont le contenu existe toujours.
+  function knownItems() {
+    var out = {};
+    Object.keys(st.items).forEach(function (id) { if (SPEC[SRS.base(id)]) out[id] = st.items[id]; });
+    return out;
+  }
+
+  function quizResult() {
+    var q = st.quiz, s = q.ex, score = Rounds.firstScore(s);
+    var next = SRS.nextLesson(course(), st.lessonsDone);
+    var passed = SRS.decision(score.tested, score.correct).newAllowed;
+    var wrong = score.tested - score.correct;
+    var card = [h('p', { class: 'big-number' }, score.correct + ' / ' + score.tested),
+      h('p', { class: 'muted' }, 'justes du premier coup (' + SRS.decision(score.tested, score.correct).percent + ' %)')];
+    if (passed) {
+      card.push(h('p', null, 'La leçon suivante est ouverte :'), h('p', null, h('strong', null, lessonTitle(G.lessons[next]))),
+        tomorrowLine(next), lessonButton(next));
+      if (!Rounds.isDone(s)) {
+        card.push(h('button', { class: 'block', onclick: function () { q.fix = true; save(); phaseQuiz(); } },
+          'Reprendre d’abord ' + (wrong > 1 ? 'mes ' + wrong + ' erreurs' : 'mon erreur')));
+      }
+    } else {
+      card.push(h('p', null, 'Il faut 80 % pour ouvrir la leçon suivante. Vos erreurs ont été reprises : vous pouvez repasser le test tout de suite.'),
+        h('button', { class: 'primary block', onclick: function () {
+          q.missed = Object.keys(s.first).filter(function (id) { return !s.first[id]; });
+          q.ex = null;
+          save(); phaseQuiz();
+        } }, 'Repasser le test'),
+        endButton('block'));
+    }
+    mount(h('h1', null, 'Test rapide'), h('div', { class: 'card' }, card));
+  }
+
+  function phaseLesson() {
+    var lesson = G.lessons[st.session.lessonId];
+    if (!st.lessonProgress || st.lessonProgress.id !== lesson.id) {
+      st.lessonProgress = { id: lesson.id, step: 0, ex: null };
+      save();
+    }
+    var done = function () { st.lessonProgress = null; setPhase('transform'); };
+    runDialogue(lesson, done);
+  }
+
+  function learn(lesson, ids) {
+    ids.forEach(function (id) {
+      [id, SRS.sayKey(id)].forEach(function (key) { if (!st.items[key]) st.items[key] = SRS.newItem(today); });
+    });
+    st.lessonsDone[lesson.id] = today;
+    st.quiz = null;   // le prochain test rapide portera sur cette leçon
+    save();
+  }
+
+  /* ---------- « Je transforme une phrase » ---------- */
+
+  function transformsToday() { return SRS.pickTransforms(TRANS, st.items, st.transforms, today, 3); }
+
+  // Phrases préparées et corrigées dans le contenu. Elles n'entrent pas dans les révisions
+  // et ne comptent ni dans les 80 % ni dans les progrès.
+  function phaseTransform() {
+    var byId = {};
+    TRANS.forEach(function (t) { byId[t.id] = t; });
+    if (!st.session.transform) { st.session.transform = Rounds.create(transformsToday()); save(); }
+    var s = st.session.transform;
+    s.queue = s.queue.filter(function (id) { return byId[id]; });
+    if (!s.items.length) return setPhase('fin');
+    runExercise({
+      get: function () { return st.session.transform; },
+      set: function (n) { st.session.transform = n; save(); },
+      head: function () {
+        return [h('h1', null, 'Je transforme une phrase'),
+          h('p', { class: 'muted small-text' }, 'Une phrase que vous connaissez, avec un seul élément changé (en gras). Écrivez-la en anglais, de mémoire.')];
+      },
+      item: function (id, retry, onAnswer, next) {
+        var t = byId[id];
+        var spec = { id: id, kind: 'line', parts: t.parts, traps: t.traps };
+        return typedCard({ spec: spec, fr: md(t.fr), audio: Compare.reference(t) }, onAnswer, next);
+      },
+      onFirst: function (id, ok) {
+        (st.transforms[id] = st.transforms[id] || []).push({ d: today, ok: ok });
+        save();
+      },
+      done: function () { setPhase('fin'); },
+      stop: 'Arrêter ici et reprendre plus tard'
+    });
+  }
+
+  function phaseEnd() {
+    var tomorrow = SRS.dueIds(st.items, SRS.addDays(today, 1)).length;
+    var up = nextUp();
+    mount(
+      h('h1', null, 'Séance terminée'),
+      h('div', { class: 'card' },
+        h('p', null, 'Well done! (bravo)'),
+        h('p', null, tomorrow ? 'Demain : ' + plural(tomorrow, 'élément à revoir', 'éléments à revoir') + '.' : 'Demain : rien à revoir.')),
+      up.mode === 'finished' ? null : h('button', { class: 'primary block', onclick: function () {
+        st.session = { day: today, phase: up.mode === 'quiz' ? 'quiz' : 'after', test: Rounds.create([]), lessonId: null };
+        save(); renderSession();
+      } }, 'Continuer : leçon suivante'),
+      h('a', { class: 'btn block', href: '#/progres' }, 'Voir mes progrès'),
+      h('a', { class: 'btn block', href: '#/' }, 'Retour à l’accueil'));
+  }
+
+  /* ---------- Leçons : progression sauvegardée ---------- */
+
+  // État des tours de l'étape en cours de la leçon (créé au premier besoin).
+  function lessonEx(ids) {
+    return {
+      get: function () {
+        if (!st.lessonProgress.ex) { st.lessonProgress.ex = Rounds.create(ids); save(); }
+        return st.lessonProgress.ex;
+      },
+      set: function (n) { st.lessonProgress.ex = n; save(); }
+    };
+  }
+
+  function nextStep(render) {
+    st.lessonProgress.step++;
+    st.lessonProgress.ex = null;
+    save();
+    render();
+  }
+
+  /* ---------- Dialogue ---------- */
+
+  function lineText(x) { return Compare.reference(x); }
+
+  function runDialogue(lesson, done) {
+    var names = ['Écouter', 'Comprendre', 'Répéter', 'Écrire', 'Écrire'];
+    var ids = lesson.lines.map(function (x) { return x.id; });
+    var byId = {};
+    lesson.lines.forEach(function (x) { byId[x.id] = x; });
+
+    function head() {
+      var i = Math.min(st.lessonProgress.step, 3);
+      return [h('p', { class: 'muted small-text' }, 'Dialogue ' + lesson.number + ' · étape ' + (i + 1) + ' / 4'),
+              h('h1', null, names[i]), dots(4, i)];
+    }
+
+    function render() {
+      var step = st.lessonProgress.step;
+      if (step === 0) return listen();
+      if (step === 1) return understand();
+      if (step === 2) return repeat();
+      if (step === 3) return produce();
+      return summary();
+    }
+
+    function listen() {
+      mount(head(),
+        h('p', { class: 'en-m' }, lesson.title),
+        h('p', { class: 'muted' }, 'Écoutez d’abord, sans traduction. Plusieurs fois si vous voulez.'),
+        h('button', { class: 'play block', onclick: function () {
+          Speech.speakAll(lesson.lines.map(lineText));
+        } }, '▶ Tout écouter'),
+        h('div', { class: 'card' }, lesson.lines.map(function (x) {
+          return h('div', { class: 'dlg-line' },
+            h('div', { class: 'who' }, lesson.characters[x.speaker].en + (x.stage ? ' (' + x.stage + ')' : '')),
+            h('div', { class: 'row', style: 'margin-top:2px;align-items:center' },
+              h('span', { class: 'en-m', style: 'flex:4' }, lineText(x)), playBtn(lineText(x), '▶', { mini: true })));
+        })),
+        h('button', { class: 'primary block', onclick: function () { nextStep(render); } }, 'Suivant : comprendre'));
+    }
+
+    function understand() {
+      mount(head(), dialogueSideBySide(lesson),
+        h('button', { class: 'primary block', onclick: function () { nextStep(render); } }, 'Suivant : répéter'));
+    }
+
+    function repeat() {
+      var ex = lessonEx(ids);
+      runExercise({
+        get: ex.get, set: ex.set,
+        head: function () { return head().concat([h('p', { class: 'muted small-text' }, 'Écoutez, puis répétez à voix haute.')]); },
+        item: function (id, retry, onAnswer, next) {
+          var x = byId[id];
+          var card = h('div', { class: 'card' });
+          var zone = h('div');
+          add(card, [
+            h('div', { class: 'speaker' }, lesson.characters[x.speaker].en),
+            h('p', { class: 'en-m' }, lineText(x)),
+            h('p', { class: 'muted' }, x.fr),
+            playBtn(lineText(x), '▶ Écouter'),
+            zone]);
+          add(zone, h('div', { class: 'row' },
+            h('button', { class: 'yes', onclick: function () { onAnswer(true); next(); } }, 'Ça va'),
+            h('button', { class: 'no', onclick: function () {
+              onAnswer(false);
+              say(lineText(x));
+              zone.innerHTML = '';
+              var nextBtn = h('button', { class: 'primary block', onclick: next }, 'Suivant');
+              add(zone, [h('p', { class: 'muted small-text', style: 'margin-top:12px' }, 'Réécoutez-la bien. Cette réplique reviendra.'), nextBtn]);
+              focusSoon(nextBtn);
+            } }, 'Pas encore')));
+          return card;
+        },
+        done: function () { nextStep(render); },
+        stop: 'Arrêter ici et reprendre plus tard'
+      });
+    }
+
+    function produce() {
+      var ex = lessonEx(ids);
+      runExercise({
+        get: ex.get, set: ex.set,
+        head: function () { return head().concat([h('p', { class: 'muted small-text' }, 'Écrivez chaque réplique en anglais, de mémoire.')]); },
+        item: function (id, retry, onAnswer, next) {
+          var spec = SPEC[id];
+          return typedCard({ spec: spec, fr: spec.fr, who: spec.who, audio: spec.audio, hints: spec }, onAnswer, next);
+        },
+        done: function () { nextStep(render); },
+        stop: 'Arrêter ici et reprendre plus tard'
+      });
+    }
+
+    function summary() {
+      learn(lesson, ids);
+      mount(head(), h('div', { class: 'card' },
+        h('p', null, 'Les ' + lesson.lines.length + ' répliques entrent dans vos révisions.'),
+        h('p', null, 'Demain, le test à froid vous demandera de retraduire le dialogue du français vers l’anglais.'),
+        h('button', { class: 'primary block', onclick: done }, 'Continuer')));
+    }
+
+    render();
+  }
+
+  function dialogueSideBySide(lesson) {
+    return [
+      h('p', null, h('span', { class: 'en-m' }, lesson.title), ' — ', lesson.titleFr),
+      h('p', { class: 'muted small-text' }, Object.keys(lesson.characters).map(function (k) {
+        var c = lesson.characters[k]; return c.en + ' : ' + c.fr;
+      }).join(' · ')),
+      h('div', { class: 'card' }, lesson.lines.map(function (x) {
+        return h('div', { class: 'dlg-line' },
+          h('div', { class: 'who' }, lesson.characters[x.speaker].en + (x.stage ? ' (' + x.stage + ')' : '')),
+          h('div', { class: 'side' },
+            h('div', null, h('span', { class: 'en-m' }, lineText(x)), ' ', playBtn(lineText(x), '▶', { mini: true })),
+            h('div', null, h('div', { class: 'fr' }, x.fr), x.lit ? h('div', { class: 'lit' }, 'Mot à mot : ' + x.lit) : null)));
+      })),
+      h('h2', null, 'Notes'),
+      h('ol', { class: 'notes' }, lesson.notes.map(function (n) { return md(n, 'li'); }))
+    ];
+  }
+
+  /* ---------- Leçons (relecture) ---------- */
+
+  function viewLessons() {
+    mount(
+      h('h1', null, 'Leçons'),
+      h('p', { class: 'muted' }, 'Relire une leçon ne change pas le calendrier de révision.'),
+      G.levels.map(function (level) {
+        var list = level.lessons.filter(function (id) { return !skipped(id); });
+        return [
+          h('h2', null, level.title),
+          list.length < level.lessons.length ? h('p', { class: 'muted small-text' }, 'Vous avez commencé au niveau 2. Pour faire aussi ces leçons, changez le point de départ dans ',
+            h('a', { href: '#/reglages' }, 'Réglages'), '.') : null,
+          list.length ? h('div', { class: 'card' }, h('ul', { class: 'list' }, list.map(lessonRow))) : null];
+      }),
+      h('h2', null, 'Textes'),
+      h('p', { class: 'muted' }, 'Facultatifs : un vrai texte, où vous touchez les mots que vous reconnaissez.'),
+      h('div', { class: 'card' }, h('ul', { class: 'list' }, G.texts.filter(function (t) { return !skipped(t.after); }).map(function (t) {
+        var open = st.lessonsDone[t.after], r = st.texts[t.id];
+        return h('li', null,
+          h('span', { class: 'grow' }, open ? h('a', { href: '#/texte/' + t.id }, t.title) : h('span', { class: 'muted' }, t.title)),
+          h('span', { class: 'tag' }, !open ? 'après le dialogue ' + G.lessons[t.after].number : r ? r.found + ' / ' + r.of + ' reconnus' : 'à lire'));
+      }))));
+  }
+
+  function lessonRow(id) {
+    var l = G.lessons[id], d = st.lessonsDone[id];
+    var inProgress = !d && st.lessonProgress && st.lessonProgress.id === id;
+    return h('li', null,
+      h('span', { class: 'grow' }, d ? h('a', { href: '#/lecon/' + id }, lessonTitle(l)) : h('span', { class: 'muted' }, lessonTitle(l))),
+      h('span', { class: 'tag' }, d ? 'faite le ' + fmtDate(d) : inProgress ? 'en cours' : 'à venir'));
+  }
+
+  function viewLessonStatic(id) {
+    var l = G.lessons[id];
+    if (!l || !st.lessonsDone[id]) return go('#/lecons');
+    mount(h('h1', null, 'Dialogue ' + l.number), dialogueSideBySide(l));
+  }
+
+  /* ---------- Textes : toucher les mots reconnus ---------- */
+
+  // Un mot touché s'allume partout où il apparaît : on compte des mots différents, pas des répétitions.
+  function viewText(id) {
+    var t = G.texts.filter(function (x) { return x.id === id; })[0];
+    if (!t || !st.lessonsDone[t.after]) return go('#/lecons');
+    var units = Words.readText(WORDS, t.en, G.nearForms, G.names.concat(G.textNames));
+    var touched = {}, shown = false;
+    var info = h('div', { class: 'word-zone' }), out = h('div', { class: 'text-result' });
+
+    // Compté : un mot débloqué, ou un mot du niveau 1 pour qui a commencé au niveau 2 (il est supposé connu).
+    function known(u) {
+      var w = u.id && WORDS.byId[u.id];
+      return !!w && (Words.unlocked(w, st.lessonsDone) || skipped(w.lesson));
+    }
+    units.forEach(function (u) { u.key = known(u) ? u.id : 'x-' + Compare.basic(u.word); });
+
+    var text = h('p', { class: 'en reading', lang: 'en' });
+    units.forEach(function (u, i) {
+      u.btn = h('button', { class: 'rword', type: 'button', 'aria-pressed': 'false', onclick: function () { touch(u); } }, u.word);
+      add(text, [i ? ' ' : null, h('span', { class: 'nobr' }, u.before, u.btn, u.after)]);
+    });
+
+    function touch(u) {
+      if (shown) { tell(u); return; }
+      touched[u.key] = !touched[u.key];
+      units.forEach(function (x) {
+        if (x.key !== u.key) return;
+        x.btn.classList.toggle('on', touched[u.key]);
+        x.btn.setAttribute('aria-pressed', String(touched[u.key]));
+      });
+    }
+
+    // Après « Voir » : le sens d'un mot connu, au toucher.
+    function tell(u) {
+      var w = WORDS.byId[u.id];
+      units.forEach(function (x) { x.btn.classList.toggle('sel', x === u); });
+      info.innerHTML = '';
+      add(info, h('div', { class: 'card word-info' },
+        h('span', { class: 'en en-m' }, u.word),
+        known(u) ? [h('p', null, wordMeaning(u, w)), playBtn(w.say, '▶ Écouter' + (sameForm(u, w) ? '' : ' ' + w.say), { mini: true })]
+                 : h('p', { class: 'muted' }, u.name ? 'Un prénom.' : 'Pas encore appris.')));
+    }
+
+    var see = h('button', { class: 'primary block', type: 'button', onclick: reveal }, 'Voir');
+
+    function reveal() {
+      shown = true;
+      var all = {}, missed = [];
+      units.forEach(function (u) {
+        u.btn.classList.remove('on');
+        u.btn.removeAttribute('aria-pressed');
+        if (!known(u)) { u.btn.classList.add('new'); return; }
+        u.btn.classList.add(touched[u.key] ? 'found' : 'missed');
+        if (!all[u.key] && !touched[u.key]) missed.push(u);
+        all[u.key] = true;
+      });
+      var of = Object.keys(all).length, found = of - missed.length;
+      st.texts[t.id] = { d: today, found: found, of: of };
+      save();
+      see.remove();
+      add(out, [
+        h('div', { class: 'card' },
+          h('p', { class: 'big-number' }, found + ' / ' + of),
+          h('p', null, 'Vous avez reconnu ' + plural(found, 'mot', 'mots') + ' sur ' + of + '.'),
+          h('p', { class: 'muted small-text' }, 'En gris : des mots pas encore appris, ou des prénoms. Touchez un mot pour voir son sens.'),
+          missed.length ? [h('h3', null, 'Vous les connaissiez aussi'), h('ul', { class: 'list' }, missed.map(function (u) {
+            var w = WORDS.byId[u.id];
+            return h('li', null, h('div', { class: 'grow' }, h('div', { class: 'en', style: 'font-size:1.4rem' }, u.word),
+              h('div', { class: 'muted small-text' }, wordMeaning(u, w))), playBtn(w.say, '▶', { mini: true }));
+          }))] : null),
+        h('button', { class: 'block', type: 'button', onclick: function () { viewText(id); window.scrollTo(0, 0); } }, 'Recommencer'),
+        h('a', { class: 'btn block', href: '#/lecons' }, 'Retour aux leçons')]);
+      out.scrollIntoView({ block: 'nearest' });
+    }
+
+    mount(
+      h('h1', null, t.title),
+      h('p', { class: 'muted' }, 'Touchez les mots que vous reconnaissez. Pas besoin de tout comprendre.'),
+      h('div', { class: 'card' }, text), info, see, out);
+  }
+
+  function sameForm(u, w) { return Compare.basic(u.word) === Compare.basic(w.say); }
+
+  // Forme différente de celle de la leçon : on rappelle le mot appris.
+  function wordMeaning(u, w) {
+    var same = sameForm(u, w) || Compare.basic(u.word) === Compare.basic(w.en);
+    var long = u.long ? h('span', { class: 'en' }, '= ' + u.long + '. ') : null;
+    return same ? w.fr : [long, h('span', { class: 'en' }, w.en), ' : ' + w.fr];
+  }
+
+  /* ---------- Mes mots ---------- */
+
+  var HOW = { e: 'par écrit', h: 'avec indice', o: 'à voix haute', i: 'avec indice', c: 'entraînement' };
+  var wordFilter = 'all', wordSearch = '';
+
+  function wordStatus(w) { return Words.status(w, st.words[w.id], st.lessonsDone); }
+
+  // Recherche : sans accents ni majuscules, en anglais comme en français.
+  function plain(s) {
+    return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/’/g, '\'');
+  }
+
+  function shortTitle(l) { return 'Dialogue ' + l.number; }
+
+  function viewWords() {
+    var open = WORDS.list.filter(function (w) { return Words.unlocked(w, st.lessonsDone); });
+    var known = open.filter(function (w) { return wordStatus(w) === 'mastered'; }).length;
+    var album = h('div');
+    var search = h('input', { type: 'text', class: 'fr', placeholder: 'Chercher en anglais ou en français', 'aria-label': 'Chercher un mot',
+                              autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    search.value = wordSearch;
+    search.addEventListener('input', function () { wordSearch = search.value; draw(); });
+    var chips = [['all', 'Tous'], ['mastered', 'Maîtrisés'], ['learning', 'À renforcer']].map(function (f) {
+      var b = h('button', { class: 'chip', type: 'button', onclick: function () { wordFilter = f[0]; draw(); } }, f[1]);
+      b.filter = f[0];
+      return b;
+    });
+
+    function draw() {
+      chips.forEach(function (b) {
+        b.classList.toggle('on', b.filter === wordFilter);
+        b.setAttribute('aria-pressed', String(b.filter === wordFilter));
+      });
+      var q = plain(wordSearch.trim()), found = 0;
+      album.innerHTML = '';
+      course().forEach(function (lid) {
+        var list = WORDS.list.filter(function (w) { return w.lesson === lid; });
+        var done = !!st.lessonsDone[lid];
+        var shown = list.filter(function (w) {
+          if (!done) return !q && wordFilter === 'all';
+          return (wordFilter === 'all' || (wordStatus(w) === 'mastered') === (wordFilter === 'mastered')) &&
+                 (!q || plain(w.en + ' ' + w.fr + ' ' + w.forms.join(' ')).indexOf(q) !== -1);
+        });
+        if (!shown.length) return;
+        found += shown.length;
+        add(album, [
+          h('h2', { class: 'album-title' }, shortTitle(G.lessons[lid]),
+            h('span', { class: 'tag' }, done ? plural(list.length, 'mot', 'mots') : list.length + ' à débloquer')),
+          h('div', { class: 'album' }, shown.map(done ? wordCard : function () { return h('div', { class: 'wcard locked', 'aria-hidden': 'true' }, '?'); }))]);
+      });
+      if (!found) add(album, h('p', { class: 'muted' }, 'Aucun mot ici pour l’instant.'));
+    }
+
+    mount(
+      h('h1', null, 'Mes mots'),
+      h('div', { class: 'card center collection' },
+        h('div', { class: 'huge-number' }, open.length),
+        h('p', null, open.length > 1 ? 'mots débloqués' : 'mot débloqué', h('span', { class: 'muted' }, ' sur ' + WORDS.list.filter(function (w) { return !skipped(w.lesson); }).length)),
+        h('p', { class: 'mastered-line' }, plural(known, 'maîtrisé', 'maîtrisés')),
+        open.length ? h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '#/dire' }, 'Dire'), h('a', { class: 'btn primary', href: '#/ecrire' }, 'Écrire'))
+              : h('p', { class: 'muted small-text' }, 'L’entraînement s’ouvre après votre première leçon.')),
+      search, h('div', { class: 'chips' }, chips), album);
+    draw();
+  }
+
+  function wordCard(w) {
+    var s = wordStatus(w), rec = st.words[w.id];
+    function line(side, label) {
+      var half = Words.half(rec, side), p = Words.percent(half), ok = Words.sideMastered(half);
+      return h('span', { class: 'wcard-tag' + (ok ? ' ok' : '') }, label + ' ' + (p === null ? '–' : p + ' %') + (ok ? ' ✓' : ''));
+    }
+    return h('a', { class: 'wcard ' + s, href: '#/mot/' + w.id },
+      h('span', { class: 'en wcard-el' }, w.en),
+      h('span', { class: 'wcard-fr' }, w.fr),
+      rec ? [line('d', 'Dire'), line('e', 'Écrire')] : h('span', { class: 'wcard-tag' }, 'nouveau'));
+  }
+
+  function viewWord(id) {
+    var w = WORDS.byId[id];
+    if (!w || !Words.unlocked(w, st.lessonsDone)) return go('#/mots');
+    var rec = st.words[id], s = wordStatus(w), l = G.lessons[w.lesson];
+    mount(
+      h('div', { class: 'card center wpage ' + s },
+        h('div', { class: w.en.length > 12 ? 'en-m' : 'en-l' }, w.en),
+        w.sound ? h('p', { class: 'hint-sound' }, '[' + w.sound + ']') : null,
+        h('p', { class: 'prompt' }, w.fr),
+        playBtn(w.en, '▶ Écouter', { mini: true }),
+        w.say !== w.en ? h('p', { class: 'small-text', style: 'margin-top:12px' }, 'Dans la leçon : ', h('span', { class: 'en' }, w.say), ' ', playBtn(w.say, '▶', { mini: true })) : null,
+        w.note || w.tip ? md(w.note || w.tip, 'p') : null,
+        h('p', { class: 'small-text muted', style: 'margin:12px 0 0' }, 'Débloqué dans ', h('a', { href: '#/lecon/' + w.lesson }, shortTitle(l)), ', le ' + fmtDate(st.lessonsDone[w.lesson]))),
+      [h('p', { class: 'center' }, h('strong', null, s === 'mastered' ? 'Maîtrisé' : 'À renforcer')),
+           halfCard('Dire', Words.half(rec, 'd')), halfCard('Écrire', Words.half(rec, 'e')),
+           h('p', { class: 'muted small-text' },
+             'Un mot est maîtrisé quand les deux moitiés le sont. Pour chacune : 3 réponses justes de suite, sur 2 jours différents, sans indice.')]);
+  }
+
+  // Une moitié de la carte d'un mot : pourcentage, ce qui manque, dernières réponses.
+  function halfCard(title, rec) {
+    var m = Words.missing(rec);
+    return h('div', { class: 'card half' + (m.left ? '' : ' ok') },
+      h('h2', null, title, h('span', { class: 'big-number' }, rec ? Words.percent(rec) + ' %' : '–')),
+      h('p', null, !m.left ? '✓ Maîtrisé'
+        : 'Il manque ' + plural(m.left, 'réponse juste', 'réponses justes de suite') + (m.otherDay ? ', un autre jour' : '') + '.'),
+      rec ? h('ul', { class: 'list' }, rec.h.slice(-5).reverse().map(function (x) {
+        return h('li', null, h('span', { class: x.ok ? 'mark-ok' : 'mark-bad' }, x.ok ? '✓' : '✗'),
+          h('span', { class: 'grow' }, x.ok ? 'juste' : 'faux'), h('span', { class: 'tag' }, HOW[x.m] + ' · ' + fmtDate(x.d)));
+      })) : null);
+  }
+
+  /* ---------- M'entraîner : dire, écrire ---------- */
+
+  /*
+    Séries de 10 mots de la collection, indépendantes des leçons. side : 'd' (cartes à dire, jugées par vous)
+    ou 'e' (à écrire, vérifiées). Elles comptent pour la maîtrise des mots, jamais pour le calendrier de révision.
+  */
+  function viewTrain(side) {
+    var says = side === 'd', title = says ? 'Dire mes mots' : 'Écrire mes mots';
+    var ids = Words.pickSeries(WORDS, st.words, { done: st.lessonsDone, side: side, today: today, max: 10 }, Math.random);
+    if (!ids.length) return go('#/');
+    var ex = Rounds.create(ids), times = [];
+
+    function goal() {
+      var c = wordCounts(), n = says ? c.leftD : c.leftE;
+      return n ? plural(n, 'mot', 'mots') + ' à maîtriser ' + (says ? 'à l’oral' : 'à l’écrit') : 'Tous vos mots sont maîtrisés ' + (says ? 'à l’oral.' : 'à l’écrit.');
+    }
+    function head() { return [h('h1', null, title), h('p', { class: 'muted small-text' }, goal())]; }
+
+    runExercise({
+      get: function () { return ex; },
+      set: function (n) { ex = n; },
+      head: head,
+      item: function (id, retry, onAnswer, next) {
+        var w = WORDS.byId[id];
+        if (says) return flipCard(w, function (ms) { if (!retry && ms < 60000) times.push(ms); }, function (ok) { onAnswer(ok); next(); });
+        return typedCard({ spec: wordSpec(w), fr: w.ask, audio: w.say, wordAudio: true, hints: wordSpec(w) }, onAnswer, next);
+      },
+      onFirst: function (id, ok, detail) { countWord(id, ok, says ? 'c' : detail.hint ? 'h' : 'e'); save(); },
+      done: result,
+      stop: 'Arrêter ici'
+    });
+
+    function result() {
+      var score = Rounds.firstScore(ex);
+      var missed = ids.filter(function (id) { return !ex.first[id]; });
+      var avg = times.reduce(function (a, b) { return a + b; }, 0) / times.length / 1000;
+      mount(head(),
+        h('div', { class: 'card' },
+          h('p', { class: 'big-number' }, score.correct + ' / ' + score.tested),
+          h('p', { class: 'muted' }, 'justes du premier coup'),
+          times.length ? h('p', null, 'En moyenne ' + avg.toFixed(1).replace('.', ',') + ' s pour retrouver un mot.') : null,
+          missed.length ? [h('h3', null, 'À revoir'), h('ul', { class: 'list' }, missed.map(function (id) {
+            var w = WORDS.byId[id];
+            return h('li', null, h('div', { class: 'grow' }, h('div', { class: 'en', style: 'font-size:1.4rem' }, w.say), h('div', { class: 'muted small-text' }, w.ask)),
+              playBtn(w.say, '▶', { mini: true }));
+          }))] : null),
+        h('button', { class: 'primary block', onclick: function () { viewTrain(side); } }, 'Une autre série'),
+        h('a', { class: 'btn block', href: says ? '#/ecrire' : '#/dire' }, says ? 'Écrire mes mots' : 'Dire mes mots'),
+        h('a', { class: 'btn block', href: '#/' }, 'Retour à l’accueil'));
+    }
+  }
+
+  // Mot de la collection à écrire : la forme vue dans la leçon, avec les autres réponses justes.
+  function wordSpec(w) {
+    return { kind: 'word', en: w.say, alts: w.also, sound: w.sound, tip: w.tip };
+  }
+
+  /*
+    Carte : le français ; on la touche pour voir l'anglais ; puis on la glisse, à droite « juste », à gauche « faux ».
+    Aussi : deux boutons, et au clavier Espace, → et ←.
+  */
+  function flipCard(w, onFlip, onAnswer) {
+    var start = Date.now(), flipped = false, done = false, from = null, dx = 0;
+    var body = h('div', { class: 'flip-body' }, h('p', { class: 'flip-fr' }, w.ask), h('p', { class: 'muted small-text' }, 'Dites-le en anglais, puis touchez la carte.'));
+    var card = h('div', { class: 'flip', role: 'button', tabindex: '0', 'aria-label': 'Voir la réponse' }, body);
+    var no = h('button', { class: 'no', type: 'button', onclick: function () { answer(false); } }, '← J’avais tort');
+    var yes = h('button', { class: 'yes', type: 'button', onclick: function () { answer(true); } }, 'J’avais raison →');
+    var choice = h('div', { class: 'row flip-choice' }, no, yes);
+    var wrap = h('div', { class: 'flip-wrap' }, card, choice);
+
+    function flip() {
+      if (flipped) return;
+      flipped = true;
+      onFlip(Date.now() - start);
+      say(w.say);
+      body.innerHTML = '';
+      add(body, [h('p', { class: 'muted' }, w.ask),
+        h('div', { class: w.say.length > 12 ? 'en-m' : 'en-l' }, w.say),
+        w.sound ? h('p', { class: 'hint-sound' }, '[' + w.sound + ']') : null,
+        w.say !== w.en ? h('p', { class: 'muted small-text' }, 'Forme de base : ', h('span', { class: 'en' }, w.en)) : null]);
+      card.classList.add('flipped');
+      card.removeAttribute('role');
+      card.removeAttribute('aria-label');
+      choice.classList.add('ready');
+    }
+    function answer(ok) {
+      if (!flipped || done) return;
+      done = true;
+      document.removeEventListener('keydown', key);
+      move(ok ? 500 : -500);
+      card.style.opacity = '0';
+      setTimeout(function () { if (wrap.isConnected) onAnswer(ok); }, 160);
+    }
+    function move(x) {
+      card.style.transform = x ? 'translateX(' + x + 'px) rotate(' + x / 25 + 'deg)' : '';
+      card.classList.toggle('right', x > 30);
+      card.classList.toggle('left', x < -30);
+    }
+    function key(e) {
+      if (!wrap.isConnected) { document.removeEventListener('keydown', key); return; }
+      if (e.repeat) return;
+      if (e.key === 'ArrowRight') answer(true);
+      else if (e.key === 'ArrowLeft') answer(false);
+      else if ((e.key === ' ' || e.key === 'Enter') && !flipped) { e.preventDefault(); flip(); }
+    }
+    card.addEventListener('pointerdown', function (e) {
+      if (done) return;
+      from = e.clientX; dx = 0;
+      card.setPointerCapture(e.pointerId);
+      card.classList.add('drag');
+    });
+    card.addEventListener('pointermove', function (e) {
+      if (from === null || !flipped) return;
+      dx = e.clientX - from;
+      move(dx);
+    });
+    card.addEventListener('pointerup', function () {
+      if (from === null) return;
+      from = null;
+      card.classList.remove('drag');
+      if (!flipped) flip();
+      else if (Math.abs(dx) > 80) answer(dx > 0);
+      else move(0);
+    });
+    card.addEventListener('pointercancel', function () { from = null; card.classList.remove('drag'); move(0); });
+    document.addEventListener('keydown', key);
+    return wrap;
+  }
+
+  /* ---------- Progrès ---------- */
+
+  // Objectifs du parcours choisi.
+  function goals() {
+    return G.canDo.filter(function (c) { return !c.items.every(function (id) { return skipped(SPEC[id].lesson); }); });
+  }
+
+  function canDo(c) {
+    var s = SRS.canDoStatus(c.items, st.items);
+    return { green: s.green, tag: s.solid + ' / ' + s.total + ' acquis' };
+  }
+
+  function viewProgress() {
+    var count = { say: 0, write: 0 }, mine = goals(), c = wordCounts();
+    Object.keys(st.items).forEach(function (key) {
+      if (SPEC[SRS.base(key)] && SRS.isProducible(st.items[key])) count[SRS.isSay(key) ? 'say' : 'write']++;
+    });
+    function stats(title, lines, words) {
+      return [h('h3', null, title), h('div', { class: 'stats' },
+        h('div', null, h('div', { class: 'big-number' }, lines), h('div', { class: 'muted' }, lines > 1 ? 'phrases' : 'phrase')),
+        h('div', null, h('div', { class: 'big-number' }, words), h('div', { class: 'muted' }, words > 1 ? 'mots maîtrisés' : 'mot maîtrisé')))];
+    }
+    mount(
+      h('h1', null, 'Ce que je sais dire et écrire'),
+      h('div', { class: 'card' },
+        h('p', { class: 'muted small-text' }, 'Phrases : seul, de mémoire, du premier coup au dernier test à froid. Mots : trois fois justes de suite.'),
+        stats('Dire', count.say, c.d), stats('Écrire', count.write, c.e)),
+      h('h2', null, 'Je sais…'),
+      G.levels.map(function (level) {
+        var list = mine.filter(function (c) { return levelOf(SPEC[c.items[0]].lesson) === level; });
+        return list.length ? [h('h3', null, level.title), h('div', { class: 'card' }, h('ul', { class: 'list' }, list.map(function (c) {
+          var s = canDo(c);
+          return h('li', null, h('span', { class: 'dot' + (s.green ? ' green' : '') }),
+            h('span', { class: 'grow' }, c.text), h('span', { class: 'tag' }, s.tag));
+        })))] : null;
+      }),
+      h('p', { class: 'muted small-text' }, 'Un élément devient vert quand vous savez le dire et l’écrire : pour chacun, deux réussites de mémoire à au moins 7 jours d’écart, sans raté depuis.'),
+      h('p', { class: 'small-text' }, 'Niveaux A1 et A2 : une estimation personnelle, pas un résultat officiel.'));
+  }
+
+  /* ---------- Réglages ---------- */
+
+  function viewSettings() {
+    var msg = h('p', { class: 'small-text', role: 'status' });
+    // 100 % = vitesse de l'enregistrement (0,85 dans les sauvegardes).
+    function pct() { return Math.round(st.settings.rate / 0.85 * 100) + ' %'; }
+    var rateLabel = h('span', null, pct());
+    var rate = h('input', { type: 'range', min: '0.6', max: '1.1', step: '0.05', value: String(st.settings.rate), 'aria-label': 'Vitesse', style: 'width:100%' });
+    rate.addEventListener('input', function () {
+      st.settings.rate = parseFloat(rate.value);
+      rateLabel.textContent = pct();
+      Speech.configure(st.settings); save();
+    });
+    var offline = h('p', { class: 'small-text muted', role: 'status' },
+      'Pas encore disponible hors ligne : gardez l’application ouverte quelques instants avec Internet.');
+    if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+      navigator.serviceWorker.ready.then(function () { offline.textContent = '✓ Leçons et audio disponibles hors ligne sur cet appareil.'; });
+    }
+    var audioBlock = [
+      h('p', null, 'Vitesse : ', rateLabel), rate,
+      playBtn('Good morning! What would you like?', '▶ Tester la voix'),
+      offline,
+      h('p', { class: 'small-text muted' }, 'Voix : Cori (Cori Samuel, LibriVox), anglais britannique, domaine public. Les mêmes enregistrements sur tous vos appareils.')];
+
+    var file = h('input', { type: 'file', accept: 'application/json,.json', hidden: true });
+    file.addEventListener('change', function () {
+      if (!file.files[0]) return;
+      Storage.importFile(file.files[0]).then(function (data) {
+        if (!confirm('Remplacer la progression de cet appareil par celle du fichier ?')) return;
+        st = data; save(); Speech.configure(st.settings);
+        msg.textContent = 'Progression importée.';
+      }).catch(function (e) { msg.textContent = 'Import impossible : ' + e.message; });
+      file.value = '';
+    });
+
+    mount(
+      h('h1', null, 'Réglages'),
+      h('h2', null, 'Point de départ'),
+      h('div', { class: 'card' }, G.levels.map(function (l) {
+        var on = st.start === l.id;
+        return h('button', { class: 'block choice' + (on ? ' on' : ''), type: 'button', 'aria-pressed': String(on),
+          onclick: function () { st.start = l.id; save(); viewSettings(); } }, (on ? '✓ ' : '') + l.button);
+      }), h('p', { class: 'muted small-text', style: 'margin:12px 0 0' }, 'Changer ne supprime rien : les leçons faites et leurs révisions restent.')),
+      h('h2', null, 'Audio'), h('div', { class: 'card' }, audioBlock),
+      h('h2', null, 'Écrire'), h('div', { class: 'card' }, writingHelp()),
+      h('h2', null, 'Prononcer'), h('div', { class: 'card' }, soundHelp()),
+      h('h2', null, 'Ma progression'),
+      h('div', { class: 'card' },
+        h('p', { class: 'muted small-text' }, 'Elle est enregistrée sur cet appareil seulement. Exportez-la pour la garder ou la transférer.'),
+        h('button', { class: 'block', onclick: function () { Storage.exportFile(st, today); } }, 'Exporter (fichier .json)'),
+        h('button', { class: 'block', onclick: function () { file.click(); } }, 'Importer un fichier'),
+        file, msg,
+        h('hr'),
+        h('button', { class: 'link', onclick: function () {
+          if (!confirm('Effacer toute la progression de cet appareil ? C’est définitif (sauf si vous avez un export).')) return;
+          st = Storage.defaults(); save();
+          go('#/bienvenue');
+        } }, 'Tout effacer')));
+  }
+})();
