@@ -21,9 +21,14 @@ Object.keys(ANGLAIS.audio).forEach(function (t) {
 function abs(u) { return new URL(u, self.registration.scope).href; }
 
 // L'audio par paquets : si le réseau coupe, ce qui est déjà gardé reste, et la visite suivante reprend à la suite.
-function inBatches(c, urls) {
+// Un paquet raté est redemandé trois fois, après 2, 4 puis 6 secondes.
+function inBatches(c, urls, tries) {
   if (!urls.length) return Promise.resolve();
-  return c.addAll(urls.slice(0, 40)).then(function () { return inBatches(c, urls.slice(40)); });
+  tries = tries || 0;
+  return c.addAll(urls.slice(0, 40)).then(function () { return inBatches(c, urls.slice(40)); }, function (e) {
+    if (tries === 3) throw e;
+    return new Promise(function (ok) { setTimeout(ok, 2000 * (tries + 1)); }).then(function () { return inBatches(c, urls, tries + 1); });
+  });
 }
 
 self.addEventListener('install', function (e) {
