@@ -50,6 +50,14 @@ tests/serve.js        local server for trying the app
 - `the`, `a` and `to` are accepted in front of a single word.
 - `traps` are typical mistakes of French speakers (« I am arrived », « since two years », « she is doctor »), each with its own explanation.
 
+## Mispronounced words
+
+When a line is said aloud (« Répéter », and « Dire » lines once the answer is shown), the learner taps the words they mispronounced (`sayLine` in `js/app.js`). They are saved in `hard`, stay underlined in every line, and are practised in « Prononcer » on the home page: the word, then its line. A word leaves the list after two different days judged « Ça va » (`Words.said`); « Pas encore » starts again. In the cold and quick tests, a tapped word counts wrong in « Dire », and a missed line counts only its tapped words. « Prononcer » itself changes neither the reviews nor the mastery.
+
+## Looking back
+
+Every answer of an exercise is kept in its state (`log` in `js/rounds.js`). « ‹ Réponse précédente », the steps listed at the top of a lesson and « Revoir mes réponses » show them read-only (`lookBack`): the current screen is set aside as it is and put back unchanged. Answers of finished steps stay until the lesson is finished (`lessonProgress.past`).
+
 ## Adding a lesson
 
 1. Copy a file in `content/dialogues/` and change its text, `id` and `number`. `parts` holds the accepted answers: the first option of each part is the reference. Do not list a long form next to its contraction: the app already treats them as equal. `transforms` holds the sentences for « Je transforme une phrase »: a known line with one element changed.

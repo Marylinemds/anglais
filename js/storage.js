@@ -15,6 +15,7 @@
       days: {},           // date → { tested, correct } du test à froid
       transforms: {},     // « Je transforme une phrase » : id → [{ d, ok }], premières réponses
       words: {},          // « Mes mots » : id → suivi (voir words.js)
+      hard: {},           // mots mal prononcés, à travailler : forme → suivi (voir words.js)
       texts: {},          // textes lus : id → { d, found, of }, dernière lecture
       settings: { rate: 0.85 },
       quiz: null,         // test rapide après une leçon : { after, passed, ex, missed }
