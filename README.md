@@ -50,6 +50,10 @@ tests/serve.js        local server for trying the app
 - `the`, `a` and `to` are accepted in front of a single word.
 - `traps` are typical mistakes of French speakers (« I am arrived », « since two years », « she is doctor »), each with its own explanation.
 
+## When the cold test comes
+
+The cold test comes before the first lesson of the day (`SRS.reviewFirst`). It never interrupts a lesson, even if midnight passes or the lesson is resumed another day, and it is skipped between lessons done in a row: once a lesson was finished today, or less than 3 hours ago. Reviews left over stay on the home page as an optional button.
+
 ## Mispronounced words
 
 When a line is said aloud (« Répéter », and « Dire » lines once the answer is shown), the learner taps the words they mispronounced (`sayLine` in `js/app.js`). They are saved in `hard`, stay underlined in every line, and are practised in « Prononcer » on the home page: the word, then its line. A word leaves the list after two different days judged « Ça va » (`Words.said`); « Pas encore » starts again. In the cold and quick tests, a tapped word counts wrong in « Dire », and a missed line counts only its tapped words. « Prononcer » itself changes neither the reviews nor the mastery.
