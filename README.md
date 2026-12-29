@@ -50,6 +50,10 @@ tests/serve.js        local server for trying the app
 - `the`, `a` and `to` are accepted in front of a single word.
 - `traps` are typical mistakes of French speakers (« I am arrived », « since two years », « she is doctor »), each with its own explanation.
 
+## Home page
+
+Three blocks, most important first: « Leçons » (progress, and the next step from `upcoming` in `js/app.js`), « M'entraîner » (`practice`: Dire, Écrire, Textes, Prononcer, for the words the lessons unlocked), then « Mes mots », the dictionary. Nothing locked is shown: an exercise appears once it can be used, and later lessons are folded under « leçons à venir ».
+
 ## When the cold test comes
 
 The cold test comes before the first lesson of the day (`SRS.reviewFirst`). It never interrupts a lesson, even if midnight passes or the lesson is resumed another day, and it is skipped between lessons done in a row: once a lesson was finished today, or less than 3 hours ago. Reviews left over stay on the home page as an optional button.
