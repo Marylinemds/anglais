@@ -107,59 +107,96 @@ function idsOf(lid) {
 }
 function learnt(st, lid, day) {
   idsOf(lid).forEach(function (id) { [id, S.sayKey(id)].forEach(function (k) { if (!st.items[k]) st.items[k] = S.newItem(day); }); });
-  st.lessonsDone[lid] = day; st.quiz = null;
+  st.lessonsDone[lid] = day;
 }
-function fresh() { return { items: {}, lessonsDone: {}, days: {}, quiz: null, lessonProgress: null }; }
-function up(st, day, course) { return S.nextUp(st, course || G.course, idsOf, day); }
-function reviewAll(st, day, wrong) {
-  var d = st.days[day] = { tested: 0, correct: 0 };
-  S.dueIds(st.items, day).forEach(function (id, i) {
-    var ok = i >= wrong; st.items[id] = S.review(st.items[id], ok, day); d.tested++; if (ok) d.correct++;
-  });
+function fresh() { return { items: {}, lessonsDone: {}, days: {}, errors: {}, quiz: null, lessonProgress: null }; }
+function up(st, day, course, now) { return S.nextUp(st, course || G.course, day, now); }
+// Dialogue 1 appris, révisions loin, et une réplique ratée à l'écrit le premier jour.
+function withError() {
+  var st = fresh(); learnt(st, 'dlg-1', D1); later(st);
+  S.mark(st.errors, 'caf-1', false, false, D1);
+  return st;
 }
+function later(st) { Object.keys(st.items).forEach(function (k) { st.items[k].due = '2027-06-01'; }); }
 
 test('premier jour : la première leçon du niveau choisi s’ouvre sans test', function () {
-  assert.deepStrictEqual(up(fresh(), D1), { mode: 'lesson', lesson: 'dlg-1', last: null });
-  assert.deepStrictEqual(up(fresh(), D1, A2), { mode: 'lesson', lesson: 'dlg-12', last: null });
+  assert.deepStrictEqual(up(fresh(), D1), { mode: 'lesson', lesson: 'dlg-1' });
+  assert.deepStrictEqual(up(fresh(), D1, A2), { mode: 'lesson', lesson: 'dlg-12' });
 });
-test('après une leçon : test rapide ; réussi, il ouvre la suivante, et seulement celle-là', function () {
-  var st = fresh(); learnt(st, 'dlg-1', D1);
-  assert.deepStrictEqual(up(st, D1), { mode: 'quiz', lesson: 'dlg-2', last: 'dlg-1' });
-  st.quiz = { after: 'dlg-1', passed: true };
-  assert.strictEqual(up(st, D1).mode, 'lesson');
-  learnt(st, 'dlg-2', D1);
-  assert.deepStrictEqual(up(st, D1), { mode: 'quiz', lesson: 'dlg-3', last: 'dlg-2' });
+test('tout le parcours le même jour, avec des erreurs : jamais de test rapide entre deux leçons', function () {
+  var st = fresh(); st.errors = { 'caf-1': '2026-12-01' };
+  G.course.forEach(function (lid) {
+    assert.deepStrictEqual(up(st, D1), { mode: 'lesson', lesson: lid });
+    learnt(st, lid, D1); later(st);
+    idsOf(lid).forEach(function (id) { S.mark(st.errors, id, false, false, '2026-12-01'); });
+  });
+  assert.strictEqual(up(st, D1).mode, 'finished');
+  assert.strictEqual(up(st, D2).mode, 'finished');
 });
-test('leçon déjà commencée : elle reste ouverte', function () {
-  var st = fresh(); learnt(st, 'dlg-1', D1); st.lessonProgress = { id: 'dlg-2' };
+test('première leçon d’un autre jour : test rapide s’il reste une erreur, une seule fois', function () {
+  var st = withError();
+  assert.deepStrictEqual(up(st, D2), { mode: 'quiz', lesson: 'dlg-2' });
+  st.quiz = { day: D2, done: false };
+  assert.strictEqual(up(st, D2).mode, 'quiz', 'commencé : on le finit');
+  st.quiz.done = true;
+  assert.strictEqual(up(st, D2).mode, 'lesson', 'fait : même si une erreur reste');
+  assert.strictEqual(up(st, '2027-05-01').mode, 'quiz', 'un autre jour : de nouveau');
+});
+test('aucune erreur : pas de test rapide', function () {
+  var st = withError(); S.mark(st.errors, 'caf-1', true, false, D2);
   assert.strictEqual(up(st, D2).mode, 'lesson');
 });
-test('révisions du jour contenant toute la dernière leçon : 80 % ouvrent, moins demandent le test rapide', function () {
-  var st = fresh(); learnt(st, 'dlg-1', D1); reviewAll(st, D2, 1);
+test('leçon commencée, ou leçon finie juste avant minuit : pas de test rapide', function () {
+  var st = withError(), T = 1800000000000;
+  st.lastLesson = T - 3600000;
+  assert.strictEqual(up(st, D2, null, T).mode, 'lesson');
+  st.lastLesson = null; st.lessonProgress = { id: 'dlg-2', step: 1, ex: null };
   assert.strictEqual(up(st, D2).mode, 'lesson');
-  st = fresh(); learnt(st, 'dlg-1', D1); reviewAll(st, D2, 3);
-  assert.strictEqual(up(st, D2).mode, 'quiz');
 });
-test('test rapide : toute la dernière leçon, 10 éléments au plus, moitié dire, moitié écrire', function () {
-  var st = fresh(); learnt(st, 'dlg-1', D1); learnt(st, 'dlg-2', D1); learnt(st, 'dlg-3', D1);
-  for (var k = 0; k < 20; k++) {
-    var q = S.quizItems(idsOf('dlg-3'), st.items, [], Math.random, D1), ids = q.map(S.base);
-    assert.strictEqual(q.length, 10);
-    assert.strictEqual(new Set(ids).size, 10);
-    assert.strictEqual(q.filter(S.isSay).length, 5);
-    idsOf('dlg-3').forEach(function (id) { assert.ok(ids.indexOf(id) !== -1, id); });
-  }
+test('contenu : seulement des erreurs d’un autre jour, sous la même forme, 10 au plus', function () {
+  var st = withError(); learnt(st, 'dlg-2', D1); learnt(st, 'dlg-3', D1); later(st);
+  st.errors = { 'caf-1': D1, 'caf-2:dire': D1, 'caf-3': D2, inconnu: D1 };
+  assert.strictEqual(S.quizItems(st, D2).join(), 'caf-2:dire,caf-1');
+  st.errors['caf-1:dire'] = D1;
+  assert.strictEqual(S.quizItems(st, D2).join(), 'caf-1:dire,caf-2:dire', 'dire et écrire jamais le même jour');
+  Object.keys(st.items).forEach(function (k) { st.errors[k] = D1; });
+  var q = S.quizItems(st, D2);
+  assert.strictEqual(q.length, 10);
+  assert.strictEqual(new Set(q.map(S.base)).size, 10);
+});
+test('contenu : un mot raté à l’entraînement revient aussi, sans calendrier', function () {
+  var st = withError();
+  st.errors = { 'what:dire': D1, 'caf-1': D1, disparu: D1 };
+  function known(id) { return id === 'what' || id === 'caf-1'; }
+  assert.strictEqual(S.quizItems(st, D2, known).join(), 'what:dire,caf-1');
+  assert.strictEqual(S.nextUp(st, G.course, D2, null, known).mode, 'quiz');
+});
+test('un mot et une réplique n’ont jamais le même identifiant', function () {
+  WX.list.forEach(function (w) { G.course.forEach(function (l) { assert.ok(idsOf(l).indexOf(w.id) === -1, w.id); }); });
+});
+test('contenu : rien de ce que les révisions du jour demandent', function () {
+  var st = withError();
+  st.items['caf-1'].due = D2;
+  assert.strictEqual(S.quizItems(st, D2).length, 0, 'à revoir aujourd’hui');
+  st.items['caf-1'] = S.review(st.items['caf-1'], false, D2);
+  assert.strictEqual(S.quizItems(st, D2).length, 0, 'déjà revu aujourd’hui');
+});
+test('erreurs : une réponse juste avec un indice ne suffit pas à en retirer une', function () {
+  var e = {};
+  S.mark(e, 'a', true, true, D1); assert.deepStrictEqual(e, {});
+  S.mark(e, 'a', false, false, D1); S.mark(e, 'a', true, true, D2); assert.deepStrictEqual(e, { a: D1 });
+  S.mark(e, 'a', true, false, D2); assert.deepStrictEqual(e, {});
+  assert.deepStrictEqual(S.pastErrors({ a: { history: [{ d: D1, ok: true }, { d: D2, ok: false }] }, b: { history: [{ d: D1, ok: false }, { d: D2, ok: true }] }, c: { history: [] } }), { a: D2 });
 });
 test('le test rapide ne touche pas au calendrier', function () {
-  var st = fresh(); learnt(st, 'dlg-1', D1);
-  var before = JSON.stringify(st.items);
-  S.quizItems(idsOf('dlg-1'), st.items, ['caf-1'], Math.random, D1);
-  assert.strictEqual(JSON.stringify(st.items), before);
+  var st = withError(), before = JSON.stringify(st);
+  S.quizItems(st, D2); up(st, D2);
+  assert.strictEqual(JSON.stringify(st), before);
 });
 test('changer de point de départ après des leçons : rien n’est perdu, le niveau 1 reprend au début', function () {
   var st = fresh(); learnt(st, 'dlg-12', D1); learnt(st, 'dlg-13', D1);
   assert.strictEqual(up(st, D1, A2).lesson, 'dlg-14');
-  assert.deepStrictEqual(up(st, D1), { mode: 'quiz', lesson: 'dlg-1', last: 'dlg-13' });
+  assert.deepStrictEqual(up(st, D1), { mode: 'lesson', lesson: 'dlg-1' });
   A1.forEach(function (l) { learnt(st, l, D1); });
   assert.strictEqual(up(st, D1).lesson, 'dlg-14');
 });

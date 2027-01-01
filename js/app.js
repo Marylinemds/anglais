@@ -63,9 +63,17 @@
     buildIndex();
     // Une leçon déjà terminée n'a plus de progression en cours.
     if (st.lessonProgress && st.lessonsDone[st.lessonProgress.id] && st.lessonProgress.step < 4) st.lessonProgress = null;
+    upgrade();
     window.addEventListener('hashchange', route);
     window.addEventListener('popstate', function () { if (onBack) onBack(); });
     route();
+  }
+
+  // Sauvegarde d'avant la liste d'erreurs, ou fichier importé.
+  function upgrade() {
+    if (!st.errors) st.errors = SRS.pastErrors(st.items);
+    if (st.quiz && !st.quiz.day) st.quiz = null;   // test rapide d'avant : il revenait entre deux leçons
+    save();
   }
 
   loadScripts(['content/audio.js'].concat(G.files)).then(boot).catch(function (e) {
@@ -236,7 +244,7 @@
           h('li', null, 'Vous retrouvez l’anglais de mémoire, avant de voir la réponse. Pas de choix multiples.'),
           h('li', null, 'Dire et écrire sont deux défis séparés : chacun a ses propres révisions, jamais le même jour pour une même phrase.'),
           h('li', null, 'Avant la première leçon du jour, un test à froid sur ce que vous avez appris, à intervalles croissants (1, 3, 7, 21, 60 jours).'),
-          h('li', null, 'Avant chaque nouvelle leçon, un test rapide sur la précédente. À 80 % de réussite, la suivante s’ouvre ; sinon, vous reprenez vos erreurs et vous le repassez.'),
+          h('li', null, 'Puis un test rapide, une seule fois par jour, avec seulement vos erreurs des jours passés. Pas d’erreur, pas de test. Entre deux leçons du même jour, rien à repasser.'),
           h('li', null, 'Peu de choses nouvelles à la fois : 6 phrases par leçon. Autant de leçons par jour que vous voulez.'),
           h('li', null, 'Une erreur revient, réponse cachée, jusqu’à ce qu’elle soit juste. Seule la première réponse compte pour vos progrès.'),
           h('li', null, 'Ensuite, vous transformez des phrases connues, un seul élément à la fois.'),
@@ -286,9 +294,11 @@
   // Éléments à revoir aujourd'hui, dont le contenu existe toujours.
   function dueNow() { return SRS.dueIds(st.items, today).filter(function (key) { return SPEC[SRS.base(key)]; }); }
 
+  function now() { return /[?&]jour=/.test(location.search) ? null : Date.now(); }
+
   // Le test à froid : avant la première leçon du jour seulement. Le reste du temps, il est proposé sans rien retarder.
   function reviewFirst() {
-    return SRS.reviewFirst(st, nextUp().lesson, today, /[?&]jour=/.test(location.search) ? null : Date.now());
+    return SRS.reviewFirst(st, nextUp().lesson, today, now());
   }
 
   // Les révisions à faire ou à finir, ou null.
@@ -324,13 +334,12 @@
     if (lesson && st.lessonProgress && st.lessonProgress.id === up.lesson) {
       var after = course()[course().indexOf(up.lesson) + 1];
       return { title: 'Finir : ' + name, text: lessonName(lesson), button: 'Continuer la leçon',
-               run: function () { start('lesson', up.lesson); }, then: after ? 'un test rapide, puis ' + shortTitle(G.lessons[after]) : null };
+               run: function () { start('lesson', up.lesson); }, then: after ? shortTitle(G.lessons[after]) : null };
     }
     if (up.mode === 'quiz') {
-      var begun = st.quiz && st.quiz.after === up.last && st.quiz.ex;
       return { title: name, text: lessonName(lesson),
-               extra: h('p', { class: 'muted small-text' }, 'D’abord, un test rapide sur ' + shortTitle(G.lessons[up.last]) + ' : à 80 %, la leçon s’ouvre.'),
-               button: begun ? 'Reprendre le test rapide' : 'Commencer par le test rapide', run: function () { start('quiz'); } };
+               extra: h('p', { class: 'muted small-text' }, 'D’abord, un test rapide : ' + quizText() + '. Une seule fois aujourd’hui.'),
+               button: quizBegun() ? 'Reprendre le test rapide' : 'Commencer par le test rapide', run: function () { start('quiz'); } };
     }
     if (up.mode === 'lesson') {
       return { title: name, text: lessonName(lesson), button: 'Commencer la leçon', run: function () { start('lesson', up.lesson); }, extra: tomorrowLine(up.lesson) };
@@ -519,9 +528,18 @@
         [x.r > 1 ? 'Reprise d’une erreur' : null, x.h ? 'avec un indice' : null].filter(Boolean).join(', ') + '.') : null);
   }
 
-  // Réplique ou mot des révisions. key : « id » (écrit) ou « id:dire ».
+  // Ce qu'on peut redemander de mémoire : une réplique, ou un mot raté à l'entraînement. Sinon null.
+  function specOf(id) {
+    if (SPEC[id]) return SPEC[id];
+    var w = WORDS.byId[id], spec = w && wordSpec(w);
+    if (!w) return null;
+    spec.id = id; spec.fr = w.ask; spec.audio = w.say;
+    return spec;
+  }
+
+  // Réplique ou mot. key : « id » (écrit) ou « id:dire ».
   function pastRecall(key) {
-    var spec = SPEC[SRS.base(key)];
+    var spec = specOf(SRS.base(key));
     return spec ? { says: SRS.isSay(key), who: spec.who, fr: spec.fr, text: spec.audio, spec: spec, line: spec.kind === 'line' } : null;
   }
 
@@ -728,16 +746,16 @@
 
   // Rappel de mémoire : le défi (dire ou écrire) vient de la clé, on ne choisit pas.
   function recallCard(key, onAnswer, next, hintNote) {
-    var spec = SPEC[SRS.base(key)], says = SRS.isSay(key), card;
+    var spec = specOf(SRS.base(key)), says = SRS.isSay(key), card;
     if (says) {
       var hints = hintBox(Hints.first(spec), true, hintNote);
       var line = spec.kind === 'line' ? sayLine(spec.audio, spec.id, 'answer') : null;
       card = selfCard({
-        prompt: [h('div', { class: 'speaker' }, spec.who),
+        prompt: [spec.who ? h('div', { class: 'speaker' }, spec.who) : null,
                  h('p', { class: 'prompt' }, spec.fr),
                  h('p', { class: 'muted' }, 'Dites-le à voix haute, puis écoutez.')],
         revealLabel: '▶ Écouter et voir la réponse',
-        reveal: function () { return [h('div', { class: 'label' }, 'Réponse'), line ? line.nodes : h('div', { class: 'answer' }, spec.audio)]; },
+        reveal: function () { return [h('div', { class: 'label' }, 'Réponse'), line ? line.nodes : h('div', { class: 'answer' }, spec.audio), spec.sound ? h('p', { class: 'hint-sound' }, '[' + spec.sound + ']') : null]; },
         audio: spec.audio,
         question: 'Aviez-vous dit la même chose ?',
         hints: hints
@@ -777,10 +795,9 @@
 
   /* ---------- Séance ---------- */
 
-  // Séance d'un autre jour à continuer telle quelle : une leçon commencée, ou le test rapide entre deux leçons à la suite.
+  // Séance d'un autre jour à continuer telle quelle : une leçon commencée.
   function resumes(s) {
-    if (s.phase === 'lesson') return !!st.lessonProgress && st.lessonProgress.id === s.lessonId && !st.lessonsDone[s.lessonId];
-    return s.phase === 'quiz' && !reviewFirst();
+    return s.phase === 'lesson' && !!st.lessonProgress && st.lessonProgress.id === s.lessonId && !st.lessonsDone[s.lessonId];
   }
 
   function viewSession() {
@@ -829,10 +846,17 @@
     if (Words.unlocked(WORDS.byId[id], st.lessonsDone)) st.words[id] = Words.record(st.words[id], ok, today, how);
   }
 
+  // Erreurs à reprendre au prochain test rapide.
+  function mark(key, ok, detail) {
+    SRS.mark(st.errors, key, ok, detail && detail.hint, today);
+    save();
+  }
+
   // key : « id » (écrit) ou « id:dire ». Seul le calendrier de ce défi change.
   function record(key, ok, detail) {
     if (!st.items[key]) return;
     track(SPEC[SRS.base(key)], ok, detail);
+    mark(key, ok, detail);
     st.items[key] = SRS.review(st.items[key], ok, today, detail && detail.hint);
     var d = st.days[today] || (st.days[today] = { tested: 0, correct: 0 });
     d.tested++;
@@ -857,7 +881,17 @@
     });
   }
 
-  function nextUp() { return SRS.nextUp(st, course(), lessonItems, today); }
+  function nextUp() { return SRS.nextUp(st, course(), today, now(), askable); }
+
+  // Déjà appris, et dont le contenu existe toujours : une leçon laissée en route ne compte pas.
+  function askable(id) { return SPEC[id] ? !!st.items[id] : !!WORDS.byId[id] && Words.unlocked(WORDS.byId[id], st.lessonsDone); }
+  function quizKeys() { return SRS.quizItems(st, today, askable); }
+  function quizBegun() { return !!(st.quiz && st.quiz.day === today && !st.quiz.done); }
+  // Ce que le test rapide contient : « vos 3 erreurs des jours passés ».
+  function quizText() {
+    var n = quizBegun() ? st.quiz.ex.items.length : quizKeys().length;
+    return n > 1 ? 'vos ' + n + ' erreurs des jours passés' : 'votre erreur d’un jour passé';
+  }
 
   // Éléments de révision appris dans une leçon.
   function lessonItems(lid) {
@@ -901,27 +935,26 @@
       lines.push(h('p', null, 'Leçon suivante :'), h('p', null, h('strong', null, lessonTitle(G.lessons[up.lesson]))),
         tomorrowLine(up.lesson), lessonButton(up.lesson), endButton('block'));
     } else {
-      var started = st.quiz && st.quiz.after === up.last && st.quiz.ex;
-      lines.push(h('p', null, 'Un test rapide, de mémoire, ouvre la leçon suivante :'),
+      lines.push(h('p', null, 'D’abord un test rapide : ' + quizText() + '. Puis la leçon suivante :'),
         h('p', null, h('strong', null, lessonTitle(G.lessons[up.lesson]))),
         h('button', { class: 'primary block', onclick: function () { setPhase('quiz'); } },
-          started ? 'Reprendre le test rapide' : 'Commencer le test rapide'),
+          quizBegun() ? 'Reprendre le test rapide' : 'Commencer le test rapide'),
         endButton('block'));
     }
     lines.push(answersButton(st.session.test));
     mount(h('h1', null, score.tested ? 'Bilan du test' : 'Séance du jour'), h('div', { class: 'card' }, lines));
   }
 
-  /* ---------- Test rapide avant une nouvelle leçon ---------- */
+  /* ---------- Test rapide : les erreurs, une fois par jour ---------- */
 
   // Il ne passe jamais par record() : ni le calendrier, ni les 7 jours, ni les progrès n'en tiennent compte.
   function phaseQuiz() {
-    var up = nextUp();
-    if (up.mode === 'finished') return setPhase('transform');
-    if (!st.quiz || st.quiz.after !== up.last) st.quiz = { after: up.last, passed: false, ex: null, missed: [] };
-    var q = st.quiz;
-    if (!q.ex) q.ex = Rounds.create(SRS.quizItems(lessonItems(up.last), knownItems(), q.missed, Math.random, today));
-    q.ex.queue = q.ex.queue.filter(function (key) { return SPEC[SRS.base(key)]; });
+    if (!st.quiz || st.quiz.day !== today) {
+      if (nextUp().mode !== 'quiz') return setPhase('after');
+      st.quiz = { day: today, done: false, ex: Rounds.create(quizKeys()) };
+    }
+    st.quiz.ex.queue = st.quiz.ex.queue.filter(function (key) { return specOf(SRS.base(key)); });
+    if (!st.quiz.ex.queue.length) st.quiz.done = true;
     save();
 
     // Fin du premier tour à 80 % : la leçon s'ouvre tout de suite, sauf si l'on choisit de reprendre ses erreurs.
@@ -931,48 +964,36 @@
     }
     runExercise({
       get: function () { return st.quiz.ex; },
-      set: function (n) { st.quiz.ex = n; if (openNow()) st.quiz.passed = true; save(); },
+      set: function (n) { st.quiz.ex = n; if (openNow() || Rounds.isDone(n)) st.quiz.done = true; save(); },
       head: function () {
         return [h('h1', null, 'Test rapide'), h('p', { class: 'muted small-text' },
-          'De mémoire : la dernière leçon et quelques éléments plus anciens. Vos révisions prévues ne changent pas.')];
+          'Vos erreurs des jours passés, de mémoire. Une seule fois par jour.')];
       },
       item: function (id, retry, onAnswer, next) { return recallCard(id, onAnswer, next); },
-      onFirst: function (id, ok, detail) { track(SPEC[SRS.base(id)], ok, detail); },
+      onFirst: function (key, ok, detail) {
+        var id = SRS.base(key);
+        if (SPEC[id]) track(SPEC[id], ok, detail);
+        else countWord(id, ok, SRS.isSay(key) ? (detail.hint ? 'i' : 'o') : (detail.hint ? 'h' : 'e'));
+        mark(key, ok, detail);
+      },
       finished: openNow,
       done: quizResult,
       stop: 'Arrêter ici et reprendre plus tard'
     });
   }
 
-  // Éléments appris dont le contenu existe toujours.
-  function knownItems() {
-    var out = {};
-    Object.keys(st.items).forEach(function (id) { if (SPEC[SRS.base(id)]) out[id] = st.items[id]; });
-    return out;
-  }
-
+  // Le test ne se repasse pas : les erreurs ont été reprises jusqu'à être justes, et reviennent un autre jour.
   function quizResult() {
-    var q = st.quiz, s = q.ex, score = Rounds.firstScore(s);
+    var q = st.quiz, s = q.ex, score = Rounds.firstScore(s), wrong = score.tested - score.correct;
     var next = SRS.nextLesson(course(), st.lessonsDone);
-    var passed = SRS.decision(score.tested, score.correct).newAllowed;
-    var wrong = score.tested - score.correct;
     var card = [h('p', { class: 'big-number' }, score.correct + ' / ' + score.tested),
-      h('p', { class: 'muted' }, 'justes du premier coup (' + SRS.decision(score.tested, score.correct).percent + ' %)')];
-    if (passed) {
-      card.push(h('p', null, 'La leçon suivante est ouverte :'), h('p', null, h('strong', null, lessonTitle(G.lessons[next]))),
-        tomorrowLine(next), lessonButton(next));
-      if (!Rounds.isDone(s)) {
-        card.push(h('button', { class: 'block', onclick: function () { q.fix = true; save(); phaseQuiz(); } },
-          'Reprendre d’abord ' + (wrong > 1 ? 'mes ' + wrong + ' erreurs' : 'mon erreur')));
-      }
-    } else {
-      card.push(h('p', null, 'Il faut 80 % pour ouvrir la leçon suivante. Vos erreurs ont été reprises : vous pouvez repasser le test tout de suite.'),
-        h('button', { class: 'primary block', onclick: function () {
-          q.missed = Object.keys(s.first).filter(function (id) { return !s.first[id]; });
-          q.ex = null;
-          save(); phaseQuiz();
-        } }, 'Repasser le test'),
-        endButton('block'));
+      h('p', { class: 'muted' }, 'justes du premier coup')];
+    if (wrong) card.push(h('p', { class: 'small-text muted' }, (wrong > 1 ? 'Ces ' + wrong + ' erreurs reviendront' : 'Cette erreur reviendra') + ' un autre jour.'));
+    card.push(h('p', null, 'La leçon suivante est ouverte :'), h('p', null, h('strong', null, lessonTitle(G.lessons[next]))),
+      tomorrowLine(next), lessonButton(next));
+    if (!Rounds.isDone(s)) {
+      card.push(h('button', { class: 'block', onclick: function () { q.fix = true; save(); phaseQuiz(); } },
+        'Reprendre d’abord ' + (wrong > 1 ? 'mes ' + wrong + ' erreurs' : 'mon erreur')));
     }
     card.push(answersButton(s));
     mount(h('h1', null, 'Test rapide'), h('div', { class: 'card' }, card));
@@ -1004,7 +1025,6 @@
       [id, SRS.sayKey(id)].forEach(function (key) { if (!st.items[key]) st.items[key] = SRS.newItem(today); });
     });
     st.lessonsDone[lesson.id] = today;
-    st.quiz = null;   // le prochain test rapide portera sur cette leçon
     save();
   }
 
@@ -1192,6 +1212,7 @@
           var spec = SPEC[id];
           return typedCard({ spec: spec, fr: spec.fr, who: spec.who, audio: spec.audio, hints: spec }, onAnswer, next);
         },
+        onFirst: mark,
         done: function () { nextStep(render); },
         stop: 'Arrêter ici et reprendre plus tard'
       });
@@ -1244,13 +1265,13 @@
       }));
   }
 
-  // La leçon suivante : on la commence ou on la continue aussi d'ici, après le test rapide s'il reste à faire.
+  // La leçon suivante : on la commence ou on la continue aussi d'ici, après le test rapide du jour s'il reste à faire.
   function nextRow(l, inProgress) {
     var quiz = nextUp().mode === 'quiz', review = reviewFirst() ? reviewStep() : null;
     return h('li', { class: 'next-lesson' },
       h('div', { class: 'grow' }, h('strong', null, lessonTitle(l)),
         review ? h('p', { class: 'muted small-text' }, 'Première leçon du jour : d’abord vos révisions.')
-          : quiz ? h('p', { class: 'muted small-text' }, 'Un test rapide sur la leçon précédente l’ouvre.') : null,
+          : quiz ? h('p', { class: 'muted small-text' }, 'D’abord, un test rapide : ' + quizText() + '.') : null,
         h('button', { class: 'primary block', type: 'button', onclick: review ? review.run : function () { start(quiz ? 'quiz' : 'lesson', l.id); } },
           review ? review.button : inProgress ? 'Continuer la leçon' : quiz ? 'Commencer par le test rapide' : 'Commencer la leçon')));
   }
@@ -1527,7 +1548,7 @@
         if (says) return flipCard(w, function (ms) { if (!retry && ms < 60000) times.push(ms); }, function (ok) { onAnswer(ok); next(); });
         return typedCard({ spec: wordSpec(w), fr: w.ask, audio: w.say, wordAudio: true, hints: wordSpec(w) }, onAnswer, next);
       },
-      onFirst: function (id, ok, detail) { countWord(id, ok, says ? 'c' : detail.hint ? 'h' : 'e'); save(); },
+      onFirst: function (id, ok, detail) { countWord(id, ok, says ? 'c' : detail.hint ? 'h' : 'e'); mark(says ? SRS.sayKey(id) : id, ok, detail); },
       past: past,
       done: result,
       stop: 'Arrêter ici'
@@ -1771,7 +1792,7 @@
       if (!file.files[0]) return;
       Storage.importFile(file.files[0]).then(function (data) {
         if (!confirm('Remplacer la progression de cet appareil par celle du fichier ?')) return;
-        st = data; save(); Speech.configure(st.settings);
+        st = data; upgrade(); Speech.configure(st.settings);
         msg.textContent = 'Progression importée.';
       }).catch(function (e) { msg.textContent = 'Import impossible : ' + e.message; });
       file.value = '';

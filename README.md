@@ -58,6 +58,12 @@ Three blocks, most important first: « Leçons » (progress, and the next step f
 
 The cold test comes before the first lesson of the day (`SRS.reviewFirst`). It never interrupts a lesson, even if midnight passes or the lesson is resumed another day, and it is skipped between lessons done in a row: once a lesson was finished today, or less than 3 hours ago. Reviews left over stay on the home page as an optional button.
 
+## Quick test
+
+At most once a day, before the first lesson of the day and after the cold test; never between lessons done in a row (`SRS.nextUp`). It asks only for errors made on earlier days, 10 at most (`SRS.quizItems`). No error, no test. `errors` in the save holds them: a wrong first answer enters it (lesson, cold test, quick test, word training), a right one without a hint leaves it. An error comes back in the form that was missed, said or written. Errors the day's reviews already ask for are left out.
+
+At 80 % the next lesson opens at once, and correcting the rest is optional. Below, the errors are corrected until right, then the lesson opens: the test is not taken again. It never changes the review schedule.
+
 ## Mispronounced words
 
 When a line is said aloud (« Répéter », and « Dire » lines once the answer is shown), the learner taps the words they mispronounced (`sayLine` in `js/app.js`). They are saved in `hard`, stay underlined in every line, and are practised in « Prononcer » on the home page: the word, then its line. A word leaves the list after two different days judged « Ça va » (`Words.said`); « Pas encore » starts again. In the cold and quick tests, a tapped word counts wrong in « Dire », and a missed line counts only its tapped words. « Prononcer » itself changes neither the reviews nor the mastery.
@@ -104,7 +110,7 @@ Then open http://localhost:8643. To test the schedule, add `?jour=2027-01-15` be
 node tests/run.js
 ```
 
-These cover the schedule, the 80 % rule, answer checking, hints, saving, the start levels and the content: every accepted answer is right and contradicts no explained mistake, transformed sentences use only learned words, every dialogue word is in « Mes mots », texts are at least 80 % known words, and every word and line has its audio.
+These cover the schedule, the 80 % rule, the quick test (once a day at most, only errors, never changes the schedule), answer checking, hints, saving, the start levels and the content: every accepted answer is right and contradicts no explained mistake, transformed sentences use only learned words, every dialogue word is in « Mes mots », texts are at least 80 % known words, and every word and line has its audio.
 
 ## Putting it on your phone (GitHub Pages)
 
